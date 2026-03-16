@@ -19,67 +19,6 @@ def get_airmass(coords,altaz_frame):
     airmass = target_altaz.secz.value
     return airmass
 
-def generate_pointings(t0,ra,dec,pointing_dbs_existing,surveys):
-    pointing_dbs = {}
-    for survey in surveys:
-        if pointing_dbs_existing[survey] is not None:
-            print(f"Using existing pointing database for {survey}.")
-            pointing_dbs[survey] = pointing_dbs_existing[survey]
-            continue
-
-        if survey == 'ztf':
-            filters = {'ztfg': 20.8, 'ztfr': 20.6, 'ztfi': 20.}
-            cadence = 1.
-            mjd_offset = 0.333
-            location = 'palomar'
-        elif survey == 'ls4':
-            filters = {'lsstg': 21.5, 'lssti': 20.9, 'lsstz': 20.3}
-            cadence = 3.
-            mjd_offset = 0.125
-            location = 'lasilla'
-        elif survey == 'model_survey':
-            filters = {'lsstu': 30., 'lsstg': 30., 'lsstr': 30.,
-                       'lssti': 30.,'lsstz': 30., 'lssty': 30.}
-            cadence = 0.1
-            mjd_offset = 0.0
-            location = 'ctio'
-        
-        num_obs = {f: int(30/cadence) for f in filters}
-        average_cadence = {f: cadence for f in filters}
-        cadence_scatter = {f: 0.001 for f in filters}
-
-        pointings = redback.simulate_transients.make_pointing_table_from_average_cadence(
-            ra=ra, dec=dec, num_obs=num_obs, average_cadence=average_cadence,
-            cadence_scatter=cadence_scatter, limiting_magnitudes=filters, 
-            initMJD=np.round(t0) + mjd_offset - 5 + np.random.uniform(-0.25,0.25)
-            )
-        
-        if survey != 'model_survey':
-            t = Time(pointings['expMJD'].values, format='mjd')
-            altaz_frame = AltAz(obstime=t, location=EarthLocation.of_site(location))
-            pointings['airmass'] = get_airmass(SkyCoord(ra*u.deg, dec*u.deg), altaz_frame)
-            pointings = pointings[(pointings['airmass']<3.0) & (pointings['airmass']>1.0)]
-
-            if len(pointings) == 0:
-                pointing_dbs[survey] = None
-                continue
-
-            for filter in filters.keys():
-                generator = skewnorm.rvs(
-                    a=-8, loc=filters[filter], scale=0.5, 
-                    size=len(pointings[pointings['filter']==filter]))
-                pointings.loc[pointings['filter']==filter, 'fiveSigmaDepth'] = generator
-
-            unique_nights = pointings['expMJD'].unique()
-
-            for night in unique_nights:
-                if np.random.random() < 0.2:
-                    pointings = pointings[pointings['expMJD'] != night]
-
-        pointing_dbs[survey] = pointings.reset_index(drop=True)
-
-    return pointing_dbs
-
 def plot_lightcurve(ztf, lsst, ls4, argus):
     plt.rcParams['font.family'] = 'DeJavu Serif'
     plt.rcParams['font.serif'] = ['Times New Roman']
@@ -89,8 +28,8 @@ def plot_lightcurve(ztf, lsst, ls4, argus):
 
     # Create a dictionary for filter colors
     filter_colors = {
-        'desg': 'dodgerblue',
-        'desr': 'orangered',
+        'argus_g': 'dodgerblue',
+        'argus_r': 'orangered',
         'lsstu': 'mediumpurple',
         'lsstg': 'dodgerblue', 
         'lsstr': 'mediumseagreen',
@@ -177,7 +116,7 @@ def plot_lightcurve(ztf, lsst, ls4, argus):
                     s=50, alpha=0.5)
             
     if argus is not None:
-        for filter in ['desg','desr']:
+        for filter in ['argus_g','argus_r']:
             obs = argus.observations[(argus.observations['detected']>0.5) & 
                                     (argus.observations['e_magnitude']<0.3) &
                                     (argus.observations['band']==filter) &
@@ -361,17 +300,16 @@ if __name__ == "__main__":
     parser.add_argument('--surveys', type=str, nargs='+', default=['lsst'], help='Surveys to simulate observations for')
     parser.add_argument('--clobber', action='store_true', help='Clobber existing simulation files', default=False)
     parser.add_argument('--plot', action='store_true', help='Plot lightcurves', default=False)
-    parser.add_argument('--tbounds', type=float, nargs=2, default=[60980.00162606769, 64632.272916088485], help='Time bounds for lightcurve plotting in days')
     parser.add_argument('--model_parameters', type=str, default=None, help='Path to CSV file with model parameters. If not provided, default distributions will be used.')
     parser.add_argument('--save_json', action='store_true', help='Save simulation results to JSON files', default=False)
     parser.add_argument('--pointing_dbs', type=str, nargs='+', help='Paths to existing pointing databases for surveys (ztf, ls4, lsst, argus). If not provided, new pointings will be generated.')
     parser.add_argument('--stacking_interval', type=float, default=None, help='If provided, the interval in days within which to stack observations.')
     parser.add_argument('--jettype', type=str, default='vegas_tophat', help='Type of jet to use in the afterglow model')
     parser.add_argument('--reverse_shock', action='store_true', help='Simulate reverse shock.')
+    parser.add_argument('--coord_range', type=float, nargs=4, default=[0,360,-20,90], help='RA and Dec range for random coordinates in format: minRA maxRA minDec maxDec')
     args = parser.parse_args()
 
     np.random.seed(args.seed)
-
     cosmo = FlatLambdaCDM(H0=70, Om0=0.3)
 
     if args.model not in ['mosfit_kilonova', 'afterglow_models_sed', 'afterglow_kilonova_sed']:
@@ -383,111 +321,105 @@ if __name__ == "__main__":
         'lsst': 9.6,   # LSST FOV in square degrees
         'argus': 50000. # Placeholder for Argus FOV in square degrees
     }
-
+    if 'argus' in args.surveys:
+        import sncosmo
+        argus_g = pd.read_parquet("argus_g_wav.parquet")
+        argus_r = pd.read_parquet("argus_r_wav.parquet")
+        argus_g = argus_g[argus_g.throughput > 1e-4]
+        argus_r = argus_r[argus_r.throughput > 1e-4]
+        sncosmo.register(
+            sncosmo.Bandpass(
+                argus_g['wavelength_nm'].values,
+                argus_g['throughput'].values,
+                name='argus_g',
+                wave_unit=u.nm
+            ),force=True
+        )
+        sncosmo.register(
+            sncosmo.Bandpass(
+                argus_r['wavelength_nm'].values,
+                argus_r['throughput'].values,
+                name='argus_r',
+                wave_unit=u.nm
+            ),force=True
+        )
+        del argus_g
+        del argus_r
+    
     outdir = f"{'-'.join(args.surveys)}{str(int(args.stacking_interval*u.day.to(u.min))) + 'min' if args.stacking_interval is not None else ''}_simulations/"
 
-    # Check if model_parameters file is provided
-    if args.model_parameters is not None and os.path.exists(args.model_parameters):
-        # Load model parameters from CSV file
-        print(f"Loading model parameters from {args.model_parameters}")
-        model_df = pd.read_csv(args.model_parameters)
-        args.num_events = len(model_df)
-        
-        # Override num_events with the number of rows in the CSV
-        args.num_events = len(model_df)
-        
-        # Extract parameters from the dataframe
-        z_arr = model_df['z'].values
-        av_arr = model_df['av'].values
-        t0_arr = np.random.uniform(args.tbounds[0], args.tbounds[1], size=len(model_df))
-        thc = 10**model_df['logthc'].values
-        thv = model_df['thv'].values if 'thv' in model_df.columns else [0.]*len(model_df)
-        p = model_df['p'].values
-        loge0 = np.log10(model_df['Eiso'].values)
-        logn0 = model_df['logn0'].values
-        loga = model_df['loga'].values if 'loga' in model_df.columns else [-np.inf]*len(model_df)
-        g0 = model_df['Gamma_0'].values
-        logepse = model_df['logepse'].values
-        logepsb = model_df['logepsB'].values
-        ksin = model_df['ksin'].values if 'ksin' in model_df.columns else [1.0]*len(model_df)
-        logepse_rvs = model_df['logepse_rvs'].values if 'logepse_rvs' in model_df.columns else [-1.0]*len(model_df)
-        logepsb_rvs = model_df['logepsB_rvs'].values if 'logepsB_rvs' in model_df.columns else [-1.0]*len(model_df)
-        p_rvs = model_df['p_rvs'].values if 'p_rvs' in model_df.columns else [2.5]*len(model_df)
-        xin = model_df['xin'].values if 'xin' in model_df.columns else [1.0]*len(model_df)
-
-        if 'ra' in model_df.columns and 'dec' in model_df.columns:
-            coords = list(zip(model_df['ra'].values, model_df['dec'].values))
-        else:
-            coords = [(np.random.uniform(0,360), np.random.uniform(-90,0.)) 
-                      for _ in range(len(model_df))]
-        
-        if 'beta' in model_df.columns:
-            beta = model_df['beta'].values
-        else:
-            beta = np.random.uniform(1.0, 6.0, size=len(model_df))
-        
-        if 'thw' in model_df.columns:
-            thw = model_df['thw'].values
-        else:
-            thw = [np.random.uniform(thc[i], np.pi/2) for i in range(len(model_df))]
-        
-        last_model = 0
+    if args.pointing_dbs is not None and len(args.pointing_dbs) == len(args.surveys):
+        pointings = {survey: pd.read_csv(db) if db is not None else None for survey, db in zip(args.surveys, args.pointing_dbs)}
     else:
-        # Use default distributions
-        if args.model_parameters is not None:
-            print(f"Warning: model_parameters file '{args.model_parameters}' not found. Using default distributions.")
-        
-        if args.model == 'mosfit_kilonova':
-            z_arr = np.random.uniform(0.01, 0.1, size=args.num_events)
-        elif args.model == 'afterglow_models_sed':
-            z_arr = np.random.uniform(0.01, 0.3, size=args.num_events)
-        elif args.model == 'afterglow_kilonova_sed':
-            z_arr = np.random.uniform(0.01, 0.3, size=args.num_events)
-        else:
-            raise ValueError(f"Model {args.model} not recognized.")
-        
-        av_arr = np.random.uniform(0.0, 0.5, size=args.num_events)
-        t0_arr = np.random.uniform(args.tbounds[0], args.tbounds[1], size=args.num_events)
-        coords = [(np.random.uniform(0,360), np.random.uniform(-90,0.)) 
-                  for _ in range(args.num_events)]
-        thc = np.random.uniform(0.05, 0.5, size=args.num_events)
-        thv = [np.random.uniform(thc[i], np.pi/2) for i in range(args.num_events)]
-        beta = np.random.uniform(1.0, 6.0, size=args.num_events)
-        thw = [np.random.uniform(thc[i], np.pi/2) for i in range(args.num_events)]
+        pointings = {}
+        for survey in args.surveys:
+            print(f"Checking for existing pointing database for {survey} at {os.path.dirname(__file__) + f'/pointing_dbs/{survey}_pointings_db.csv'}")
+            if not os.path.exists(os.path.dirname(__file__) + f"/pointing_dbs/{survey}_pointings_db.csv"):
+                pointings[survey] = None
+            else:
+                pointings[survey] = pd.read_csv(os.path.dirname(__file__) + f"/pointing_dbs/{survey}_pointings_db.csv")
 
-        p = np.random.uniform(2.0, 3.0, size=args.num_events)
-        loge0 = np.random.uniform(50.0, 53.0, size=args.num_events)
-        logn0 = np.random.uniform(-4.0, 0.0, size=args.num_events)
-        loga = [-np.inf]*args.num_events
+    tbounds = [np.inf,-np.inf]
+    for pointing in list(pointings.values()):
+        tbounds[0] = min(tbounds[0],pointing['expMJD'].min())
+        tbounds[1] = max(tbounds[1],pointing['expMJD'].max())
 
-        g0 = [5e2]*args.num_events
-        logepse = [-1.0]*args.num_events
-        logepsb = [-1.0]*args.num_events
-        ksin = [1.0]*args.num_events
-        xin = [1.0]*args.num_events
+    # Load model parameters from CSV file
+    print(f"Loading model parameters from {args.model_parameters}")
+    model_df = pd.read_csv(args.model_parameters)
+    model_df = model_df.set_index('grb_index')
+    args.num_events = len(model_df)
+    eta = 0.15
+    
+    # Extract parameters from the dataframe
+    z_arr = model_df['z'].values
+    av_arr = model_df['av'].values
+    t0_arr = np.random.uniform(tbounds[0], tbounds[1], size=len(model_df)) if 't0' not in model_df.columns else model_df['t0'].values
+    thc = 10**model_df['logthc'].values
+    thv = model_df['thv'].values if 'thv' in model_df.columns else [0.]*len(model_df)
+    p = model_df['p'].values
+    loge0 = np.log10(model_df['Eiso'].values*(1-eta)/eta)
+    logn0 = model_df['logn0'].values
+    loga = model_df['loga'].values if 'loga' in model_df.columns else [-np.inf]*len(model_df)
+    g0 = model_df['Gamma_0'].values
+    logepse = model_df['logepse'].values
+    logepsb = model_df['logepsB'].values
+    ksin = model_df['ksin'].values if 'ksin' in model_df.columns else [1.0]*len(model_df)
+    logepse_rvs = model_df['logepse_rvs'].values if 'logepse_rvs' in model_df.columns else [-1.0]*len(model_df)
+    logepsb_rvs = model_df['logepsB_rvs'].values if 'logepsB_rvs' in model_df.columns else [-1.0]*len(model_df)
+    p_rvs = model_df['p_rvs'].values if 'p_rvs' in model_df.columns else [2.5]*len(model_df)
+    duration = 10**model_df['logduration'].values if 'logduration' in model_df.columns else [10.0]*len(model_df)
+    xin = model_df['xin'].values if 'xin' in model_df.columns else [1.0]*len(model_df)
 
-        last_model = 0 if args.clobber or not os.path.exists(f'{outdir}/{args.model}_model_parameters.csv') else len(pd.read_csv(f'{outdir}/{args.model}_model_parameters.csv'))
-
-        model_df = pd.DataFrame({
-            'event_id': [f"{args.model}_{i + last_model}" for i in range(args.num_events)],
-            'redshift': z_arr,
-            'av': av_arr,
-            't0_mjd_transient': t0_arr,
-            'ra': [ra for ra, dec in coords],
-            'dec': [dec for ra, dec in coords],
-            'thc': thc,
-            'thv': thv,
-            'p': p,
-            'loge0': loge0,
-            'logn0': logn0,
-            'xin': xin
-        })
-
-        os.makedirs(os.path.dirname(outdir), exist_ok=True)
-        if args.clobber or not os.path.exists(f'{outdir}/{args.model}_model_parameters.csv'):
-            model_df.to_csv(f'{outdir}/{args.model}_model_parameters.csv', index=False)
-        elif os.path.exists(f'{outdir}/{args.model}_model_parameters.csv'):
-            model_df.to_csv(f'{outdir}/{args.model}_model_parameters.csv', mode='a', header=False, index=False)
+    if 'ra' in model_df.columns and 'dec' in model_df.columns:
+        coords = list(zip(model_df['ra'].values, model_df['dec'].values))
+    else:
+        coords = [(
+            np.random.uniform(args.coord_range[0], args.coord_range[1]), 
+            np.random.uniform(args.coord_range[2], args.coord_range[3])
+            ) for _ in range(len(model_df))]
+    
+    if 'beta' in model_df.columns:
+        beta = model_df['beta'].values
+    else:
+        beta = np.random.uniform(1.0, 6.0, size=len(model_df))
+    
+    if 'thw' in model_df.columns:
+        thw = model_df['thw'].values
+    else:
+        thw = [np.random.uniform(thc[i], np.pi/2) for i in range(len(model_df))]
+    
+    model_df = model_df.assign(
+        t0 = t0_arr,
+        ra = [coord[0] for coord in coords],
+        dec = [coord[1] for coord in coords]
+    )
+    
+    os.makedirs(os.path.dirname(outdir), exist_ok=True)
+    if args.clobber or not os.path.exists(f'{outdir}/{args.model}_model_parameters.csv'):
+        model_df.reset_index().to_csv(f'{outdir}/{args.model}_model_parameters.csv', index=False)
+    elif os.path.exists(f'{outdir}/{args.model}_model_parameters.csv'):
+        model_df.reset_index().to_csv(f'{outdir}/{args.model}_model_parameters.csv', mode='a', header=False, index=False)
 
     model_kwargs = {}
 
@@ -513,22 +445,12 @@ if __name__ == "__main__":
         'afterglow_kwargs': {},
         'kilonova_kwargs': parameters_kn,
     }
-
-    if args.pointing_dbs is not None and len(args.pointing_dbs) == len(args.surveys):
-        pointing_dbs = {survey: pd.read_csv(db) if db is not None else None for survey, db in zip(args.surveys, args.pointing_dbs)}
-    else:
-        pointing_dbs = {}
-        for survey in args.surveys:
-            print(f"Checking for existing pointing database for {survey} at {os.path.dirname(__file__) + f'/pointing_dbs/{survey}_pointings_db.csv'}")
-            if not os.path.exists(os.path.dirname(__file__) + f"/pointing_dbs/{survey}_pointings_db.csv"):
-                pointing_dbs[survey] = None
-            else:
-                pointing_dbs[survey] = pd.read_csv(os.path.dirname(__file__) + f"/pointing_dbs/{survey}_pointings_db.csv")
     
     detected = [{}]*args.num_events
     os.makedirs(os.path.dirname(outdir), exist_ok=True)
     all_sims = []
-    for i in range(args.num_events):
+    model_indices = model_df.index
+    for model_index,i in zip(model_indices,range(args.num_events)):
         z = z_arr[i]
         av = av_arr[i]
         t0 = t0_arr[i]
@@ -571,6 +493,7 @@ if __name__ == "__main__":
                 'reverse_logepse': logepse_rvs[i],
                 'reverse_logepsb': logepsb_rvs[i],
                 'reverse_p': p_rvs[i],
+                'duration': duration[i]
             })
         else:
             model_kwargs['afterglow_kwargs'].update({
@@ -595,9 +518,7 @@ if __name__ == "__main__":
         elif args.model == 'afterglow_kilonova_sed':
             model_kwargs_in = model_kwargs
         
-        pointings = generate_pointings(t0, ra, dec, pointing_dbs, args.surveys)
         sims = {}
-
         for survey in args.surveys:
             if pointings[survey] is None:
                 continue
@@ -609,6 +530,16 @@ if __name__ == "__main__":
                 survey_fov_sqdeg=survey_fovs[survey],
                 stacking_interval=args.stacking_interval
             )
+            sims[survey].observations['detected'] = [
+                1. if (
+                        time > 0.
+                    ) & (
+                        magerr < 0.2
+                    ) else 0. for time,magerr in zip(
+                        sims[survey].observations['time (days)'],
+                        sims[survey].observations['e_magnitude']
+                    )
+            ]
         for survey in args.surveys:
             if pointings[survey] is None:
                 detected[i][survey] = False
@@ -619,7 +550,7 @@ if __name__ == "__main__":
             continue
 
         sims_df = pd.concat([sims[survey].observations.assign(survey=survey) if sims.get(survey) is not None else pd.DataFrame() for survey in args.surveys])
-        all_sims.append(sims_df.assign(event_id=f"{args.model}_{i + last_model}"))
+        all_sims.append(sims_df.assign(event_id=f"{args.model}_{model_index}"))
         if args.plot:
             ztf = sims['ztf'] if 'ztf' in sims else None
             lsst = sims['lsst'] if 'lsst' in sims else None
@@ -627,7 +558,7 @@ if __name__ == "__main__":
             argus = sims['argus'] if 'argus' in sims else None
             model_survey = sims['model_survey'] if 'model_survey' in sims else None
             fig, ax = plot_lightcurve(ztf, lsst, ls4, argus)
-            fig.savefig(f'{outdir}/{args.model}_event_{i + last_model}_lightcurve.png', bbox_inches='tight')
+            fig.savefig(f'{outdir}/{args.model}_event_{model_index}_lightcurve.png', bbox_inches='tight')
             plt.close(fig)
     print("Simulation complete.")
     if all_sims is None or len(all_sims) == 0:
