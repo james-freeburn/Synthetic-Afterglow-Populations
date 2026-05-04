@@ -18,7 +18,7 @@ class GRBPopulation:
         self.n_events = n_events
         self.cosmo = cosmo
 
-    def synthesize_population(self):
+    def synthesize_population_lgrbs(self):
         redshifts = sample_redshifts(self.rng, self.n_events, **self.params['GRBFR'])
         Liso = 10**sample_Liso(self.rng, redshifts, **self.params['Liso'])*u.erg/u.s
         Ep = generate_correlated(
@@ -67,6 +67,46 @@ class GRBPopulation:
             'thv': thv,
             'on_axis': np.sin(thv) < np.maximum(np.sin(thj), 1/Gamma_0),
         })
+
+    def synthesize_population_sgrbs(self):
+        redshifts = sample_redshifts(self.rng, self.n_events, GRBFR=GRBFR_C01)
+        Ep = sample_Ep_sgrbs(self.rng, self.n_events)
+
+        Liso = generate_correlated(
+            self.rng,
+            Ep, 
+            K=0.034, 
+            S=0.84, 
+            Sigma=0.2, 
+            X0=670, 
+            Y0=1e52
+        )
+
+        Eiso = generate_correlated(
+            self.rng,
+            Ep, 
+            K=0.042, 
+            S=1.1, 
+            Sigma=0.2, 
+            X0=670, 
+            Y0=1e51
+        )
+        self.grbs = pd.DataFrame({
+            'z': redshifts,
+            'd_L': self.cosmo.luminosity_distance(redshifts).to(u.cm),
+            'Liso': Liso,
+            'Eiso': Eiso,
+            'Ep': Ep,
+            'Gamma_0': [5e2]*self.n_events,
+            'thj': np.random.uniform(3*u.deg.to(u.rad), 6*u.deg.to(u.rad), self.n_events),
+            'duration_rest': 2*(Eiso/Liso),
+            'duration_obs': (1+redshifts)*2*(Eiso/Liso),
+            't90': (1-np.sqrt(0.1))*(1+redshifts)*2*(Eiso/Liso),
+            'alpha': [-0.6]*self.n_events,
+            'beta': [-2.5]*self.n_events,
+            'thv': [0.]*self.n_events,
+            'on_axis': [True]*self.n_events,
+        })
     
     def simulate_observations(self, instruments):
         onaxis_grbs = self.grbs[self.grbs['on_axis']]
@@ -79,12 +119,34 @@ class GRBPopulation:
 def GRBFR_G22(z,p0=79,pz1=3.33,pz2=3.42,pz3=6.21):
     return p0*(1+z)**pz1/(1+((1+z)/pz2)**pz3)
 
-def sample_redshifts(rng,n_samples,**kwargs):
+def GRBFR_C01(z,zp=2.3,p1=2.8,p2=3.5):
+    return (1+p1*z)/((1+z/zp)**p2)
+
+def sgrb_epdist(Ep, alpha1=0.53, alpha2=4., Epb=1600):
+    return np.where(Ep < Epb, (Ep / Epb)**-alpha1, (Ep / Epb)**-alpha2)
+
+def sample_Ep_sgrbs(rng, n_samples):
+    Ep_arr = np.geomspace(0.1, 1e5, 100)
+    Phi = sgrb_epdist(Ep_arr)
+    CDF = cumulative_trapezoid(Phi, Ep_arr, initial=0)
+    CDF/= CDF[-1]
+
+    inv_cdf = interp1d(
+        CDF,
+        Ep_arr,
+        bounds_error=False,
+    )
+
+    # Draw samples
+    u = rng.uniform(size=n_samples)
+    return inv_cdf(u)
+
+def sample_redshifts(rng,n_samples,GRBFR=GRBFR_G22,**kwargs):
     z = np.linspace(0.01, 10.0, 100)
 
     V = cosmo.comoving_volume(z)
     dVdz = np.gradient(V.value, z)
-    dNdz = GRBFR_G22(z,**kwargs) * dVdz / (1 + z)
+    dNdz = GRBFR(z,**kwargs) * dVdz / (1 + z)
     pdf_z = dNdz / trapezoid(dNdz, z)
 
     CDF = cumulative_trapezoid(pdf_z, z, initial=0)
@@ -173,6 +235,8 @@ if __name__ == "__main__":
                         type=str,
                         default='GRB_population.csv',
                         help='Output CSV file name.')
+    parser.add_argument('--short', action='store_true',
+                        help='Generate short GRBs instead of long GRBs.')
     parser.add_argument('--clobber', action='store_true', 
                         help='Overwrite existing output file if it exists.')
     args = parser.parse_args()
@@ -209,7 +273,10 @@ if __name__ == "__main__":
     # Generating GRB parameters.
     print('Generating ',args.nevents,' GRB events.')
     grb_population = GRBPopulation(rng, params_G22, args.nevents, cosmo)
-    grb_population.synthesize_population()
+    if args.short == True:
+        grb_population.synthesize_population_sgrbs()
+    else:
+        grb_population.synthesize_population_lgrbs()
 
     print('Simulating GRB observations for different instruments.')
     grb_population.simulate_observations(instruments)
