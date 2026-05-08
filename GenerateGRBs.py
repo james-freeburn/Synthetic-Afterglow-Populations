@@ -1,10 +1,152 @@
 import numpy as np
+import json
+import os
+import scipy.stats as stats
 import pandas as pd
 from astropy.cosmology import FlatLambdaCDM
 import astropy.units as u
-from scipy.integrate import cumulative_trapezoid,trapezoid
+from scipy.integrate import cumulative_trapezoid, trapezoid
 from scipy.interpolate import interp1d
 import argparse
+try:
+    import yaml
+except ImportError:
+    yaml = None
+
+def _load_extinction_av(n, rng):
+    """Sample host A_V from a lognormal fit to GRB X-ray extinction measurements."""
+    grb_obs = pd.read_csv(os.path.dirname(__file__) + '/data/grb_extinction_measurements.csv')
+    grb_obs = grb_obs[
+        ~grb_obs['A_V_X_val'].isna() &
+        ~grb_obs['A_V_X_err_plus'].isna() &
+        ~grb_obs['A_V_X_err_minus'].isna()
+    ].reset_index(drop=True)
+    grb_obs['A_V_X_val'] = grb_obs['A_V_X_val'].astype(float)
+    shape, loc, scale = stats.lognorm.fit(grb_obs['A_V_X_val'], floc=0)
+    return stats.lognorm.rvs(s=shape, loc=loc, scale=scale, size=n, random_state=rng)
+
+
+def _load_params_file(path):
+    """Load a parameter file, returning a dict (spec) or DataFrame (posterior).
+
+    .json / .yaml / .yml  -> distribution spec dict
+    .csv                  -> posterior sample DataFrame
+    """
+    ext = os.path.splitext(path)[1].lower()
+    if ext == '.json':
+        with open(path) as f:
+            return json.load(f)
+    elif ext in ('.yaml', '.yml'):
+        if yaml is None:
+            raise ImportError("PyYAML is required for .yaml files: pip install pyyaml")
+        with open(path) as f:
+            return yaml.safe_load(f)
+    else:
+        return pd.read_csv(path)
+
+
+def _parse_lgrb_pop_params(raw):
+    """Attach astropy units to correlation parameter dicts loaded from YAML/JSON.
+
+    YAML stores plain numbers; this function re-attaches the units that
+    generate_correlated and synthesize_population_lgrbs expect.
+    """
+    import copy
+    p = copy.deepcopy(raw)
+    p['Ep-Liso']['X0']      = p['Ep-Liso']['X0']      * u.erg / u.s
+    p['Ep-Liso']['Y0']      = p['Ep-Liso']['Y0']      * u.keV
+    p['Ep-Eiso']['X0']      = p['Ep-Eiso']['X0']      * u.erg
+    p['Ep-Eiso']['Y0']      = p['Ep-Eiso']['Y0']      * u.keV
+    p['Gamma_0-Eiso']['X0'] = p['Gamma_0-Eiso']['X0'] * u.erg
+    p['theta_j-Eiso']['X0'] = p['theta_j-Eiso']['X0'] * u.erg
+    p['theta_j-Eiso']['Y0'] = p['theta_j-Eiso']['Y0'] * u.rad
+    return p
+
+
+def _sample_from_spec(spec, n, rng):
+    """Draw n samples from a distribution spec dict.
+
+    Each key is a parameter name; the value is a dict with at minimum
+    a 'distribution' key. Supported distributions:
+
+      uniform    : lower, upper
+      fixed      : value  (null -> NaN)
+      normal     : mean, std
+      lognorm    : shape, scale  (loc fixed at 0)
+      lognorm_fit: no keys - fits lognormal to the bundled GRB extinction data
+    """
+    samples = {}
+    for param, opts in spec.items():
+        dist = opts['distribution'].lower().strip()
+        if dist == 'uniform':
+            samples[param] = rng.uniform(opts['lower'], opts['upper'], size=n)
+        elif dist == 'fixed':
+            val = opts.get('value')
+            if val is None:
+                val = np.nan
+            samples[param] = [val] * n
+        elif dist == 'normal':
+            samples[param] = rng.normal(opts['mean'], opts['std'], size=n)
+        elif dist == 'lognorm':
+            samples[param] = stats.lognorm.rvs(
+                s=opts['shape'], loc=0., scale=opts['scale'],
+                size=n, random_state=rng
+            )
+        elif dist == 'lognorm_fit':
+            samples[param] = _load_extinction_av(n, rng)
+        else:
+            raise ValueError(f"Unknown distribution '{dist}' for parameter '{param}'")
+    return pd.DataFrame(samples)
+
+
+def generate_parameters(df, ag_params, rng, kn_params = None):
+    """Merge afterglow microphysics parameters into a GRB population DataFrame.
+
+    Parameters
+    ----------
+    df : DataFrame
+        GRB population (one row per event).
+    ag_params : dict or DataFrame
+        dict  -> distribution spec (JSON/YAML); sampled independently per event.
+        DataFrame -> posterior samples; drawn with replacement.
+    rng : numpy.random.Generator
+    kn_params : dict or DataFrame, optional
+        Kilonova parameters (not used in this function).
+    """
+    n = len(df)
+    if isinstance(ag_params, dict):
+        samples = _sample_from_spec(ag_params, n, rng)
+        has_rs = 'logRb' in samples.columns and not pd.isna(samples['logRb']).all()
+        if has_rs:
+            samples['p_rvs'] = samples['p']
+            samples['logepse_rvs'] = samples['logepse']
+            samples['logepsB_rvs'] = samples['logepsB'] + samples['logRb']
+            samples['reverse_shock'] = True
+        else:
+            if 'logRb' not in samples.columns:
+                samples['logRb'] = np.nan
+            samples['p_rvs'] = np.nan
+            samples['logepse_rvs'] = np.nan
+            samples['logepsB_rvs'] = np.nan
+            samples['reverse_shock'] = False
+    else:
+        # Posterior samples mode
+        idx = rng.choice(len(ag_params), size=n, replace=True)
+        samples = ag_params.iloc[idx].reset_index(drop=True)
+        samples = samples.assign(
+            av=_load_extinction_av(n, rng),
+            p_rvs=samples['p'],
+            logepse_rvs=samples['logepse'],
+            logepsB_rvs=samples['logepsB'] + samples['logRb'],
+            reverse_shock=True,
+        )
+    
+    if isinstance(kn_params, dict):
+        kn_samples = _sample_from_spec(kn_params, n, rng)
+        samples = pd.concat([samples, kn_samples], axis=1)
+
+    return pd.merge(df.reset_index(drop=True), samples, left_index=True, right_index=True)
+
 
 class Instrument:
     def __init__(self, name, energy_band):
@@ -12,11 +154,13 @@ class Instrument:
         self.energy_band = energy_band
 
 class GRBPopulation:
-    def __init__(self, rng, params, n_events, cosmo):
+    def __init__(self, rng, params, n_events, cosmo, sgrb_params=None):
         self.rng = rng
         self.params = params
+        self.sgrb_params = sgrb_params or {}
         self.n_events = n_events
         self.cosmo = cosmo
+        self.grbs = pd.DataFrame()
 
     def synthesize_population_lgrbs(self):
         redshifts = sample_redshifts(self.rng, self.n_events, **self.params['GRBFR'])
@@ -47,11 +191,48 @@ class GRBPopulation:
         )
 
         f = self.rng.normal(size=self.n_events, **self.params['f'])
-        alpha = self.rng.normal(size=self.n_events, **self.params['alpha'])
-        beta = self.rng.normal(size=self.n_events, **self.params['beta'])
+        prompt_alpha = self.rng.normal(size=self.n_events, **self.params['prompt_alpha'])
+        prompt_beta = self.rng.normal(size=self.n_events, **self.params['prompt_beta'])
         thv = np.arccos(self.rng.uniform(0.0, 1.0, self.n_events))
+        
+        self.grbs = pd.concat(
+            [self.grbs,pd.DataFrame({
+                'type': ['long']*self.n_events,
+                'z': redshifts,
+                'd_L': self.cosmo.luminosity_distance(redshifts).to(u.cm),
+                'Liso': Liso,
+                'Eiso': Eiso,
+                'Ep': Ep,
+                'Gamma_0': Gamma_0,
+                'thj': thj,
+                'duration_rest': f*(Eiso/Liso),
+                'duration_obs': (1+redshifts)*f*(Eiso/Liso),
+                't90': (1-np.sqrt(0.1))*(1+redshifts)*f*(Eiso/Liso),
+                'prompt_alpha': prompt_alpha,
+                'prompt_beta': prompt_beta,
+                'thv': thv,
+                'on_axis': np.sin(thv) < np.maximum(np.sin(thj), 1/Gamma_0),
+                })],ignore_index=True)
 
-        self.grbs = pd.DataFrame({
+    def synthesize_population_sgrbs(self):
+        p = self.sgrb_params
+        redshifts = sample_redshifts(self.rng, self.n_events, GRBFR=GRBFR_C01, **p['GRBFR'])
+        Ep = sample_Ep_sgrbs(self.rng, self.n_events, **p['Ep'])
+
+        Liso = generate_correlated(self.rng, Ep, **p['Liso-Ep'])
+        Eiso = generate_correlated(self.rng, Ep, **p['Eiso-Ep'])
+
+        thv = np.arccos(self.rng.uniform(0.0, 1.0, self.n_events))
+        Gamma_0 = p['Gamma_0'] * np.ones(self.n_events)
+        thj = self.rng.uniform(
+            p['thj_min_deg'] * u.deg.to(u.rad),
+            p['thj_max_deg'] * u.deg.to(u.rad),
+            self.n_events,
+        )
+        f = p['duration_factor']
+
+        self.grbs = pd.concat([self.grbs, pd.DataFrame({
+            'type': ['short'] * self.n_events,
             'z': redshifts,
             'd_L': self.cosmo.luminosity_distance(redshifts).to(u.cm),
             'Liso': Liso,
@@ -59,60 +240,19 @@ class GRBPopulation:
             'Ep': Ep,
             'Gamma_0': Gamma_0,
             'thj': thj,
-            'duration_rest': f*(Eiso/Liso),
-            'duration_obs': (1+redshifts)*f*(Eiso/Liso),
-            't90': (1-np.sqrt(0.1))*(1+redshifts)*f*(Eiso/Liso),
-            'alpha': alpha,
-            'beta': beta,
+            'duration_rest': f * (Eiso / Liso),
+            'duration_obs': (1 + redshifts) * f * (Eiso / Liso),
+            't90': (1 - np.sqrt(0.1)) * (1 + redshifts) * f * (Eiso / Liso),
+            'prompt_alpha': [p['prompt_alpha']] * self.n_events,
+            'prompt_beta': [p['prompt_beta']] * self.n_events,
             'thv': thv,
-            'on_axis': np.sin(thv) < np.maximum(np.sin(thj), 1/Gamma_0),
-        })
+            'on_axis': np.sin(thv) < np.maximum(np.sin(thj), 1 / Gamma_0),
+        })], ignore_index=True)
 
-    def synthesize_population_sgrbs(self):
-        redshifts = sample_redshifts(self.rng, self.n_events, GRBFR=GRBFR_C01)
-        Ep = sample_Ep_sgrbs(self.rng, self.n_events)
-
-        Liso = generate_correlated(
-            self.rng,
-            Ep, 
-            K=0.034, 
-            S=0.84, 
-            Sigma=0.2, 
-            X0=670, 
-            Y0=1e52
-        )
-
-        Eiso = generate_correlated(
-            self.rng,
-            Ep, 
-            K=0.042, 
-            S=1.1, 
-            Sigma=0.2, 
-            X0=670, 
-            Y0=1e51
-        )
-        self.grbs = pd.DataFrame({
-            'z': redshifts,
-            'd_L': self.cosmo.luminosity_distance(redshifts).to(u.cm),
-            'Liso': Liso,
-            'Eiso': Eiso,
-            'Ep': Ep,
-            'Gamma_0': [5e2]*self.n_events,
-            'thj': np.random.uniform(3*u.deg.to(u.rad), 6*u.deg.to(u.rad), self.n_events),
-            'duration_rest': 2*(Eiso/Liso),
-            'duration_obs': (1+redshifts)*2*(Eiso/Liso),
-            't90': (1-np.sqrt(0.1))*(1+redshifts)*2*(Eiso/Liso),
-            'alpha': [-0.6]*self.n_events,
-            'beta': [-2.5]*self.n_events,
-            'thv': [0.]*self.n_events,
-            'on_axis': [True]*self.n_events,
-        })
-    
     def simulate_observations(self, instruments):
-        onaxis_grbs = self.grbs[self.grbs['on_axis']]
         observables_all = pd.DataFrame()
         for instrument in instruments:
-            observables = onaxis_grbs.apply(GRB_observables, axis=1, instrument=instrument)
+            observables = self.grbs.apply(GRB_observables, axis=1, instrument=instrument)
             observables_all = pd.concat([observables_all, observables], axis=1)
         self.grbs = self.grbs.merge(observables_all, left_index=True, right_index=True, how='left')
 
@@ -125,9 +265,9 @@ def GRBFR_C01(z,zp=2.3,p1=2.8,p2=3.5):
 def sgrb_epdist(Ep, alpha1=0.53, alpha2=4., Epb=1600):
     return np.where(Ep < Epb, (Ep / Epb)**-alpha1, (Ep / Epb)**-alpha2)
 
-def sample_Ep_sgrbs(rng, n_samples):
+def sample_Ep_sgrbs(rng, n_samples, alpha1=0.53, alpha2=4., Epb=1600):
     Ep_arr = np.geomspace(0.1, 1e5, 100)
-    Phi = sgrb_epdist(Ep_arr)
+    Phi = sgrb_epdist(Ep_arr, alpha1=alpha1, alpha2=alpha2, Epb=Epb)
     CDF = cumulative_trapezoid(Phi, Ep_arr, initial=0)
     CDF/= CDF[-1]
 
@@ -190,27 +330,27 @@ def generate_correlated(rng, X, K, S, Sigma, Y0, X0):
     mu_arr = K + S*np.log10(X/X0)
     return Y0*10**np.array([rng.normal(mu, Sigma) for mu in mu_arr])
 
-def band(Es,E_p,alpha=-1.,beta=-2.3):
-    E_0 = E_p/(alpha+2.)
-    return np.array([((E/100.)**alpha)*np.exp(-E/E_0) 
-                     if E < (alpha - beta)*E_0 
-                     else 
-                     (((alpha-beta)*E_0/100.)**(alpha-beta))*
-                     (np.exp(beta-alpha)*(E/100.)**beta)
+def band(Es, E_p, prompt_alpha=-1., prompt_beta=-2.3):
+    E_0 = E_p / (prompt_alpha + 2.)
+    return np.array([((E/100.)**prompt_alpha)*np.exp(-E/E_0)
+                     if E < (prompt_alpha - prompt_beta)*E_0
+                     else
+                     (((prompt_alpha-prompt_beta)*E_0/100.)**(prompt_alpha-prompt_beta))*
+                     (np.exp(prompt_beta-prompt_alpha)*(E/100.)**prompt_beta)
                      for E in Es])
 
 def GRB_observables(GRB, instrument):
     d = {}
     
     Es_rest = np.geomspace(1e0,1e4,int(1e2))
-    rest_spectrum = band(Es_rest,GRB.Ep,GRB.alpha,GRB.beta)
-    I = trapezoid(Es_rest*rest_spectrum,Es_rest)
+    rest_spectrum = band(Es_rest, GRB.Ep, GRB.prompt_alpha, GRB.prompt_beta)
+    I = trapezoid(Es_rest*rest_spectrum, Es_rest)
     
     P = GRB.Liso / (4. * np.pi * GRB.d_L**2) / I
     F = (1 + GRB.z) * GRB.Eiso / (4. * np.pi * GRB.d_L**2) / I
 
     Es_obs = np.geomspace(instrument.energy_band[0], instrument.energy_band[1], int(1e2))
-    obs_spectrum = band(Es_obs, GRB.Ep/(1+GRB.z), GRB.alpha, GRB.beta)
+    obs_spectrum = band(Es_obs, GRB.Ep/(1+GRB.z), GRB.prompt_alpha, GRB.prompt_beta)
     
     photons = trapezoid(obs_spectrum, Es_obs)
     energy = trapezoid(Es_obs * obs_spectrum, Es_obs)
@@ -233,54 +373,105 @@ if __name__ == "__main__":
                         help='Random seed for reproducibility.')
     parser.add_argument('--output',
                         type=str,
-                        default='GRB_population.csv',
-                        help='Output CSV file name.')
-    parser.add_argument('--short', action='store_true',
-                        help='Generate short GRBs instead of long GRBs.')
-    parser.add_argument('--clobber', action='store_true', 
+                        default='GRB_population',
+                        help='Output Parquet file name.')
+    parser.add_argument('--population', type=str, choices=['long', 'short', 'both'], default='long',
+                        help='Specify the GRB population to generate.')
+    parser.add_argument('--lgrb-params',
+                        type=str,
+                        default=None,
+                        help='Afterglow parameter file for long GRBs. Accepts a JSON/YAML '
+                             'distribution spec or a CSV of posterior samples. '
+                             'Required when generating long GRBs.')
+    parser.add_argument('--sgrb-params',
+                        type=str,
+                        default=None,
+                        help='Afterglow parameter file for short GRBs. Accepts a JSON/YAML '
+                             'distribution spec or a CSV of posterior samples. '
+                             'Defaults to data/sgrb_params_default.yaml.')
+    parser.add_argument('--kilonova-params',
+                        type=str,
+                        default=None,
+                        help='YAML file of kilonova model parameters. Values are stamped as '
+                             'kn_<key> columns onto short GRBs; long GRBs receive NaN. '
+                             'Defaults to data/kilonova_params_default.yaml.')
+    parser.add_argument('--lgrb-pop-params',
+                        type=str,
+                        default=None,
+                        help='YAML/JSON file of long GRB population parameters. '
+                             'Defaults to data/lgrb_pop_params_default.yaml.')
+    parser.add_argument('--sgrb-pop-params',
+                        type=str,
+                        default=None,
+                        help='YAML/JSON file of short GRB population parameters. '
+                             'Defaults to data/sgrb_pop_params_default.yaml.')
+    parser.add_argument('--clobber', action='store_true',
                         help='Overwrite existing output file if it exists.')
     args = parser.parse_args()
 
-    if not args.clobber:
-        import os
-        if os.path.exists(args.output):
-            print(f"Error: Output file '{args.output}' already exists. Use --clobber to overwrite.")
-            exit(1)
+    if not args.clobber and os.path.exists(args.output + '.parquet'):
+        print(f"Error: Output file '{args.output}.parquet' already exists. Use --clobber to overwrite.")
+        exit(1)
 
     rng = np.random.default_rng(seed=args.seed)
     cosmo = FlatLambdaCDM(H0=70, Om0=0.3, Tcmb0=2.725)
 
-    params_G22 = {
-        'GRBFR': {'p0': 79, 'pz1': 3.33, 'pz2': 3.42, 'pz3': 6.21},
-        'Liso': {'alpha1': 0.97, 'alpha2': 2.21, 'Liso0': 10**52.02, 'delta': 0.64, 'Lmin': 10**47},
-        'Ep-Liso': {'K': 0.27, 'S': 0.56, 'Sigma': 0.18, 'Y0': 406.7*u.keV, 'X0': 3.38e52*u.erg/u.s},
-        'Ep-Eiso': {'K': -0.12, 'S': 0.58, 'Sigma': 0.18, 'Y0': 406.7*u.keV, 'X0': 9.1e52*u.erg},
-        'Gamma_0-Eiso': {'K': 2.1, 'S': 0.3, 'Sigma': 0.1, 'Y0': 1., 'X0': 1e52*u.erg},
-        'theta_j-Eiso': {'K': 9.65, 'S': -0.203, 'Sigma': 0.1, 'Y0': 1.*u.rad, 'X0': 1*u.erg},
-        'f': {'loc': 3., 'scale': 0.23},
-        'alpha': {'loc': -1., 'scale': 0.1},
-        'beta': {'loc': -2.3, 'scale': 0.1}
-    }
+    _data = os.path.join(os.path.dirname(__file__), 'data')
+    lgrb_pop = _parse_lgrb_pop_params(
+        _load_params_file(args.lgrb_pop_params or os.path.join(_data, 'lgrb_pop_params_default.yaml'))
+    )
+    sgrb_pop = _load_params_file(
+        args.sgrb_pop_params or os.path.join(_data, 'sgrb_pop_params_default.yaml')
+    )
 
     instruments = [
-        Instrument('Fermi', (10, 1000)),
-        Instrument('Swift', (15, 150)),
-        Instrument('BATSE', (20, 2000)),
-        Instrument('XTRA', (30, 3000)),
+        Instrument('10-1000', (10, 1000)),
+        Instrument('15-150', (15, 150)),
         Instrument('50-300', (50, 300))
     ]
 
-    # Generating GRB parameters.
-    print('Generating ',args.nevents,' GRB events.')
-    grb_population = GRBPopulation(rng, params_G22, args.nevents, cosmo)
-    if args.short == True:
+    # Synthesize GRB population
+    print('Generating', args.nevents, 'GRB events.')
+    grb_population = GRBPopulation(rng, lgrb_pop, args.nevents, cosmo, sgrb_params=sgrb_pop)
+    if args.population in ('short', 'both'):
         grb_population.synthesize_population_sgrbs()
-    else:
+    if args.population in ('long', 'both'):
         grb_population.synthesize_population_lgrbs()
 
     print('Simulating GRB observations for different instruments.')
     grb_population.simulate_observations(instruments)
 
-    grb_population.grbs.to_csv(args.output, index=False)
+    kn_path = args.kilonova_params or os.path.join(
+        os.path.dirname(__file__), 'data', 'kilonova_params_default.yaml'
+    )
+    kn_params = _load_params_file(kn_path)
+
+    # Assign afterglow microphysics parameters per population
+    lgrb_mask = grb_population.grbs['type'] == 'long'
+    sgrb_mask = grb_population.grbs['type'] == 'short'
+    parts = []
+    if lgrb_mask.any():
+        lgrb_path = args.lgrb_params or os.path.join(
+            os.path.dirname(__file__), 'data', 'lgrb_params_default.csv'
+        )
+        lgrb_df = generate_parameters(
+            grb_population.grbs[lgrb_mask], _load_params_file(lgrb_path), rng
+        )
+        for key in kn_params:
+            lgrb_df[f'kn_{key}'] = np.nan
+        parts.append(lgrb_df)
+    if sgrb_mask.any():
+        sgrb_path = args.sgrb_params or os.path.join(
+            os.path.dirname(__file__), 'data', 'sgrb_params_default.yaml'
+        )
+        sgrb_df = generate_parameters(
+            grb_population.grbs[sgrb_mask], _load_params_file(sgrb_path), rng, 
+            kn_params=_load_params_file(kn_path) if kn_params is not None else None
+        )
+        parts.append(sgrb_df)
+    grb_population.grbs = pd.concat(parts, ignore_index=True)
+    grb_population.grbs.insert(0, 'grb_index', range(len(grb_population.grbs)))
+
+    grb_population.grbs.to_parquet(args.output + '.parquet', index=False)
     print('done!')
 
