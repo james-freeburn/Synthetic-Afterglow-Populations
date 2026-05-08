@@ -1,45 +1,10 @@
 import numpy as np
 import os
-import scipy.stats as stats
 from VegasAfterglow import ISM, TophatJet, Observer, Radiation, Model
 import pandas as pd
 import astropy.units as u
 import argparse
 import extinction
-
-def generate_parameters(df,posterior,rng,ext=False):
-    grb_obs = pd.read_csv(os.path.dirname(__file__) + '/data/grb_extinction_measurements.csv')
-    grb_obs = grb_obs[~grb_obs['A_V_X_val'].isna() & ~grb_obs['A_V_X_err_plus'].isna() & ~grb_obs['A_V_X_err_minus'].isna()].reset_index(drop=True)
-    grb_obs['A_V_X_val'] = grb_obs['A_V_X_val'].astype(float)
-    shape, loc, scale = stats.lognorm.fit(grb_obs['A_V_X_val'], floc=0)
-    av = stats.lognorm.rvs(s=shape, loc=loc, scale=scale, size=len(df))
-
-    posterior_indices = rng.choice(len(posterior), size=len(df), replace=True)
-    posterior_samples = posterior.iloc[posterior_indices].reset_index(drop=True)
-    posterior_samples = posterior_samples.assign(
-        av=av,
-        p_rvs = posterior_samples['p'],
-        logepse_rvs = posterior_samples['logepse'],
-        logepsB_rvs = posterior_samples['logepsB'] + posterior_samples['logRb'],
-        reverse_shock = True,
-    )
-    return pd.merge(df.reset_index(drop=True), posterior_samples, left_index=True, right_index=True)
-
-def generate_sgrb_parameters(df,rng):
-    return df.assign(
-        logn0=rng.uniform(-3, -1., size=len(df)),
-        logepse=-1.,
-        logepsB=-2.,
-        logthc=rng.uniform(np.log10(6.*np.pi/180), np.log10(20.*np.pi/180), size=len(df)),
-        p = rng.uniform(2.2, 2.8, size=len(df)),
-        logRb=np.nan,
-        logduration=np.nan,
-        av=0.,
-        p_rvs = np.nan,
-        logepse_rvs = np.nan,
-        logepsB_rvs = np.nan,
-        reverse_shock = False,
-    )
 
 def check_detectability(row, limmag, wavel):
     d = {}
@@ -149,13 +114,6 @@ if __name__ == "__main__":
                         type=str,
                         default='GRB_population.csv',
                         help='GRB population to draw from.')
-    parser.add_argument('-p', '--posterior',
-                        type=str,
-                        help='Posterior file to draw from.')
-    parser.add_argument('-s', '--seed',
-                        type=int,
-                        default=12345,
-                        help='Seed for random number generator.')
     parser.add_argument('-l', '--limmag',
                         type=float,
                         default=23.,
@@ -178,49 +136,26 @@ if __name__ == "__main__":
     parser.add_argument('-r', '--radio_lcs',
                         action='store_true',
                         help='Whether to generate radio light curves.')
-    parser.add_argument('--shortgrbs',
-                        type=str,
-                        default=None,
-                        help='Whether to also generate short GRBs.')
     parser.add_argument('--clobber', 
                         action='store_true', 
                         help='Clobber existing output file', 
                         default=False)
     
     args = parser.parse_args()
-    rng = np.random.default_rng(seed=args.seed)
     limmag = args.limmag
     pop = args.grbpopulation
     out = 'GRB_afterglows_' + args.name + '.csv'
-    posterior = pd.read_csv(args.posterior)
 
-    # Generating GRB parameters.
-    GRB_population = pd.read_csv(pop) 
-    GRB_population = GRB_population.reset_index(names='grb_index')
-    if args.shortgrbs is not None:
-        GRB_population['population'] = 'long'
+    GRB_population = pd.read_csv(pop)
+    if 'grb_index' not in GRB_population.columns:
+        GRB_population = GRB_population.reset_index(names='grb_index')
     if args.offaxis == False:
         GRB_population = GRB_population[
-            (GRB_population.thv <= GRB_population.thj) | 
+            (GRB_population.thv <= GRB_population.thj) |
             (np.sin(GRB_population.thv) <= 1./GRB_population.Gamma_0)
             ].reset_index(drop=True)
 
-    print('Generating afterglow parameters for',
-          len(GRB_population),'GRB events.')
-
-    GRB_population = generate_parameters(GRB_population,posterior,rng)
-
-    if args.shortgrbs is not None:
-        sgrbs = pd.read_csv(args.shortgrbs)
-        sgrbs = sgrbs.reset_index(names='grb_index')
-        sgrbs['population'] = 'short'
-        sgrbs['grb_index'] += np.max(GRB_population.grb_index) + 1
-        print('Generating afterglow parameters for',
-              len(sgrbs),'short GRB events.')
-        sgrbs = generate_sgrb_parameters(sgrbs,rng)
-        GRB_population = pd.concat([GRB_population, sgrbs], ignore_index=True)
-
-    print('done! ... Calculating afterglow detectability...')
+    print('Calculating afterglow detectability for', len(GRB_population), 'GRB events.')
     GRB_population = GRB_population.merge(
         GRB_population.apply(
         check_detectability, axis=1, limmag=limmag, wavel=args.filter*u.nm
