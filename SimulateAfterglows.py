@@ -1,6 +1,6 @@
 import os
-import json
 import argparse
+import logging
 
 import numpy as np
 import pandas as pd
@@ -13,87 +13,48 @@ from astropy.coordinates import SkyCoord
 import astropy.units as u
 from astropy.cosmology import FlatLambdaCDM
 from dustmaps.sfd import SFDQuery
-from VegasAfterglow import ISM, TophatJet, Observer, Radiation, Model
+import tqdm
+import extinction
 
-BAND_TO_FID = {
-    'ztfg': 1, 'lsstg': 1,
-    'ztfr': 2, 'lsstr': 2,
-    'ztfi': 3, 'lssti': 3,
-    'lsstz': 4, 'lssty': 5, 'lsstu': 6,
-}
+log = logging.getLogger(__name__)
+    
+def model_flux(t_d, wavel, model, model_type='afterglow', base_model='vegas_tophat', cosmo=FlatLambdaCDM(H0=70, Om0=0.3)):    
+    t  = np.atleast_1d(t_d.to(u.day).value).ravel()
+    nu = np.atleast_1d(wavel.to(u.Hz, equivalencies=u.spectral()).value).ravel()
+   
+    av_mw   = float(model.get('av_mw', 0.0))
+    kwargs = build_parameters(model, av_mw=0.0)
+    kwargs.update(output_format='flux_density', frequency=nu[0])
 
-# Redback may call VegasAfterglow constructors with old keyword names.
-# Patch the symbols inside redback.vegas_models so both old and new APIs work.
-try:
-    from redback.transient_models.afterglow_models import vegas_models as _vegas_models
+    if model_type == 'afterglow':
+        from redback.model_library import modules_dict
+        kwargs.update(build_afterglow_kwargs(model, base_model, cosmo))
+        ag_func = modules_dict['afterglow_models'][base_model]
+        flux = ag_func(t, **kwargs)
+    elif model_type == 'kilonova':
+        kwargs.update(build_kilonova_kwargs(model))
+        flux = np.concatenate([
+            redback.transient_models.kilonova_models.mosfit_kilonova(t[t < 30.], **kwargs),
+            np.zeros(np.sum(t >= 30.)),
+        ])
+    # Apply host-galaxy and MW extinction using the extinction package
+    wavel_obs_aa = np.array([(nu[0] * u.Hz).to(u.AA, equivalencies=u.spectral()).value])
+    ext_mw = extinction.fm07(wavel_obs_aa, av_mw)[0]
+    return flux * 10.0 ** (-ext_mw / 2.5)
 
-    _orig_wind = _vegas_models.Wind
+def plot_lightcurve(ztf, lsst, ls4, argus, row=None, model=None,
+                    jettype='vegas_tophat', cosmo=None):
+    if cosmo is None:
+        cosmo = FlatLambdaCDM(H0=70, Om0=0.3)
+    """Plot survey observations with optional afterglow/kilonova model curves.
 
-    def _wind_compat(*args, **kwargs):
-        if 'k' in kwargs and 'k_m' not in kwargs:
-            kwargs['k_m'] = kwargs.pop('k')
-        return _orig_wind(*args, **kwargs)
-
-    _vegas_models.Wind = _wind_compat
-
-    _orig_radiation = _vegas_models.Radiation
-
-    def _radiation_compat(*args, **kwargs):
-        # ssc_cooling was renamed to cmb_cooling in newer VegasAfterglow
-        if 'ssc_cooling' in kwargs:
-            if 'cmb_cooling' not in kwargs:
-                kwargs['cmb_cooling'] = kwargs.pop('ssc_cooling')
-            else:
-                kwargs.pop('ssc_cooling')
-        return _orig_radiation(*args, **kwargs)
-
-    _vegas_models.Radiation = _radiation_compat
-except Exception:
-    pass
-
-def vegas_check(t_d,wavel,model):
-    eta = 0.15
-    medium = ISM(n_ism=10**model.logn0)
-    jet = TophatJet(
-        theta_c=10**model.logthc,
-        E_iso=model.Eiso * (1 - eta) / eta,
-        Gamma0=model.Gamma_0,
-        duration=10**model.logduration,
-        spreading=False,
-    )
-    obs = Observer(lumi_dist=model.d_L, z=model.z, theta_obs=0.0)
-
-    rad_fwd = Radiation(
-        eps_e=10**model.logepse,
-        eps_B=10**model.logepsB,
-        p=model.p,
-        xi_e=1.0,
-    )
-    rad_rvs = Radiation(
-        eps_e=10**model.logepse,
-        eps_B=10**model.logepsB_rvs,
-        p=model.p,
-        xi_e=1.0,
-    )
-
-    ag_model = Model(
-        jet=jet,
-        medium=medium,
-        observer=obs,
-        fwd_rad=rad_fwd,
-        rvs_rad=rad_rvs,
-    )
-    t = np.array([t_d.to(u.s).value])
-    nu = np.array([wavel.to(u.Hz, equivalencies=u.spectral()).value])
-    mag = redback.utils.calc_ABmag_from_flux_density(ag_model.flux_density(t, nu).total / 1e-26)[0].value
-    return mag
-
-def get_airmass(coords,altaz_frame):
-    target_altaz = coords.transform_to(altaz_frame)
-    airmass = target_altaz.secz.value
-    return airmass
-
-def plot_lightcurve(ztf, lsst, ls4, argus):
+    Parameters
+    ----------
+    row : dict or pd.Series, optional
+        Event parameter row; required to draw model curves.
+    model : str, optional
+        One of 'afterglow_models_sed', 'mosfit_kilonova', 'afterglow_kilonova_sed'.
+    """
     plt.rcParams['font.family'] = 'DeJavu Serif'
     plt.rcParams['font.serif'] = ['Times New Roman']
     plt.rcParams['text.usetex'] = False
@@ -105,70 +66,84 @@ def plot_lightcurve(ztf, lsst, ls4, argus):
         'lssti': 'goldenrod',     'lsstz': 'orangered',    'lssty': 'maroon',
         'ztfg': 'dodgerblue',     'ztfr': 'mediumseagreen', 'ztfi': 'goldenrod',
     }
+    filter_wavels = {
+        'argus_g': 477.0, 'argus_r': 623.1,
+        'lsstu': 365.0,  'lsstg': 475.4, 'lsstr': 622.2,
+        'lssti': 754.1,  'lsstz': 869.0, 'lssty': 971.4,
+        'ztfg': 477.0,   'ztfr': 623.1,   'ztfi': 754.1,
+    }
     fig, ax = plt.subplots(figsize=(10, 8))
     fontsize = 25
 
     def _plot_survey(survey_obj, filters, label_prefix, marker,
-                     markersize=10, alpha=0.7, mag_err_cut=None,
-                     nondet_time_positive=True, nondet_alpha=0.5, skip_empty=False):
+                     markersize=10, alpha=0.7, nondet_alpha=0.5):
         if survey_obj is None:
             return
         df = survey_obj.observations
         for filt in filters:
-            det_mask = (df['detected'] > 0.5) & (df['band'] == filt) & (df['time (days)'] > 0)
-            if mag_err_cut is not None:
-                det_mask &= df['e_magnitude'] < mag_err_cut
+            det_mask = (df['detected'] > 0.5) & (df['band'] == filt) & (df['time (days)'] > 0) & (df['e_magnitude'] < 0.3)
             obs = df[det_mask]
-            if skip_empty and len(obs) == 0:
+            if len(obs) == 0:
                 continue
             ax.errorbar(obs['time (days)'], obs['magnitude'], yerr=obs['e_magnitude'],
                         label=f'{label_prefix} {filt[-1]}', color=filter_colors[filt],
                         marker=marker, linestyle='', markersize=markersize, alpha=alpha,
                         markeredgecolor='black', markeredgewidth=1.5, elinewidth=1, capsize=3)
-            nd_time = df['time (days)'] > 0 if nondet_time_positive else df['time (days)'] < 0
-            non_det = df[(df['band'] == filt) & ((df['detected'] <= 0.5) | nd_time)]
+            non_det = df[(df['band'] == filt) & (df['detected'] <= 0.5)]
             ax.scatter(non_det['time (days)'], non_det['limiting_magnitude'],
                        color=filter_colors[filt], marker='v', s=50, alpha=nondet_alpha)
 
-    _plot_survey(ztf,   ['ztfg', 'ztfr', 'ztfi'],                                    'ZTF',   'o')
-    _plot_survey(lsst,  ['lsstu', 'lsstg', 'lsstr', 'lssti', 'lsstz', 'lssty'],      'LSST',  'D', skip_empty=True)
-    _plot_survey(ls4,   ['lsstg', 'lssti', 'lsstz'],                                  'LS4',   's', nondet_time_positive=False)
-    _plot_survey(argus, ['argus_g', 'argus_r'],                                       'Argus', 'o',
-                 markersize=5, alpha=0.5, mag_err_cut=0.3, nondet_time_positive=False, nondet_alpha=0.1)
+    _plot_survey(ztf,   ['ztfg', 'ztfr', 'ztfi'],                               'ZTF',   'o')
+    _plot_survey(lsst,  ['lsstu', 'lsstg', 'lsstr', 'lssti', 'lsstz', 'lssty'], 'LSST',  'D')
+    _plot_survey(ls4,   ['lsstg', 'lssti', 'lsstz'],                             'LS4',   's')
+    _plot_survey(argus, ['argus_g', 'argus_r'],                                  'Argus', 'o',
+                 markersize=5, alpha=0.5, nondet_alpha=0.1)
 
-    def _detected(survey_obj, mag_err_cut=None):
-        if survey_obj is None:
-            return None
-        mask = survey_obj.observations['detected'] > 0.5
-        if mag_err_cut is not None:
-            mask &= survey_obj.observations['e_magnitude'] < mag_err_cut
-        return survey_obj.observations[mask]
+    # Auto-scale axes to detected points
+    det_frames = [
+        s.observations[s.observations['detected'] > 0.5]
+        for s in (lsst, ztf, ls4) if s is not None
+    ]
+    if argus is not None:
+        det_frames.append(argus.observations[
+            (argus.observations['detected'] > 0.5) &
+            (argus.observations['e_magnitude'] < 0.3)
+        ])
+    if det_frames:
+        all_det = pd.concat(det_frames)
+        t_min, t_max = all_det['time (days)'].min(), all_det['time (days)'].max()
+        m_min, m_max = all_det['magnitude'].min(),   all_det['magnitude'].max()
+        t_pad, m_pad = 0.1 * (t_max - t_min), 0.1 * (m_max - m_min)
+        ax.set_xlim(t_min - t_pad, t_max + t_pad)
+        ax.set_ylim(m_max + m_pad, m_min - m_pad)  # inverted
 
-    survey_specs = [(lsst, None), (ztf, None), (ls4, None), (argus, 0.3)]
-    det_dfs = [_detected(s, mc) for s, mc in survey_specs]
-    time_maxes = [df['time (days)'].max() if df is not None and len(df) > 0 else 0      for df in det_dfs]
-    time_mins  = [df['time (days)'].min() if df is not None and len(df) > 0 else np.inf for df in det_dfs]
-    mag_maxes  = [df['magnitude'].max()   if df is not None and len(df) > 0 else 0      for df in det_dfs]
-    mag_mins   = [df['magnitude'].min()   if df is not None and len(df) > 0 else np.inf for df in det_dfs]
+    # --- Model curves -------------------------------------------------------
+    if row is not None and model is not None:
+        row_s = pd.Series(row) if isinstance(row, dict) else row
+        # Use a finer time grid spanning the axis limits
+        xlim = ax.get_xlim()
+        t_lo = max(xlim[0], 1e-3)
+        t_hi = xlim[1] if xlim[1] > t_lo else 30.
+        t_curve = np.logspace(np.log10(t_lo), np.log10(t_hi), 200) * u.day
+        for filt in ['lsstu','lsstg','lsstr','lssti','lsstz','lssty']:
+            wavel = np.array(filter_wavels[filt] *np.ones(len(t_curve))) * u.nm  # r-band proxy
+            if model in ('afterglow_models_sed', 'afterglow_kilonova_sed'):
+                ag_flux = model_flux(
+                    t_curve, wavel, row_s, model_type='afterglow', base_model=jettype, cosmo=cosmo,
+                )
+                ag_mag  = (ag_flux * u.mJy).to(u.ABmag).value
+                finite  = np.isfinite(ag_mag)
+                ax.plot(t_curve.value[finite], ag_mag[finite],
+                        color=filter_colors[filt], lw=2, ls='--', zorder=-1)
 
-    time_max = np.nanmax(time_maxes)
-    time_min = np.nanmin(time_mins)
-    time_max = None if np.isnan(time_max) else time_max
-    time_min = None if np.isnan(time_min) else time_min
+            if model in ('mosfit_kilonova', 'afterglow_kilonova_sed'):
+                kn_flux = model_flux(t_curve, wavel, row_s, model_type='kilonova', base_model='mosfit_kilonova', cosmo=cosmo)         # mJy
+                kn_mag  = (kn_flux * u.mJy).to(u.ABmag).value
+                finite  = np.isfinite(kn_mag)
+                ax.plot(t_curve.value[finite], kn_mag[finite],
+                        color=filter_colors[filt], lw=2, ls=':', zorder=-1)
 
-    mag_maxes = np.nanmax(mag_maxes)
-    mag_mins = np.nanmin(mag_mins)
-    mag_maxes = None if np.isnan(mag_maxes) else mag_maxes
-    mag_mins = None if np.isnan(mag_mins) else mag_mins
-
-    try:
-        ax.set_xlim(time_min - 0.1*(time_max-time_min), time_max + 0.1*(time_max-time_min))
-    except:
-        pass
-    try:
-        ax.set_ylim(mag_maxes + (mag_maxes - mag_mins)*0.1, mag_mins - (mag_maxes - mag_mins)*0.1)
-    except:
-        pass
+    # ------------------------------------------------------------------------
     ax.tick_params(labelsize=fontsize)
     ax.tick_params(axis='both', which='major', direction='in', length=5, width=1)
     ax.set_xlabel('Time since GRB (days)', fontsize=fontsize)
@@ -182,413 +157,398 @@ def plot_lightcurve(ztf, lsst, ls4, argus):
 
     return fig, ax
 
-def save_json(df, filename):
-    first_detection = df[df['detected'] > 0.5].sort_values('time').iloc[0] if any(df['detected'] > 0.5) else None
-    psfFlux, psfFluxErr = redback.utils.abmag_to_flux_density_and_error_inmjy(
-        first_detection['magnitude'], first_detection['e_magnitude'])
-    psfFlux = float(psfFlux) * 1e6
-    psfFluxErr = float(psfFluxErr) * 1e6
+def build_kilonova_kwargs(row, base_model='mosfit_kilonova'):
+    """Reconstruct the kilonova parameter dict columns in the row."""
+    kn_dict = {key: val for key, val in row.items()
+               if key in KILONOVA_ARGUMENTS and pd.notna(val)}
+    return {'base_model': base_model, **kn_dict}
 
-    output_data = {
-        '_id': int(np.random.random() * 1e18),
-        'objectId': f"simulated_{filename.replace('simulations/', '').replace('.json', '')}",
-        'candidate': {
-            'ra': ra,
-            'dec': dec,
-            'jd': first_detection['time'] + 2400000.5 if first_detection is not None else t0 + 2400000.5,
-            'fid': BAND_TO_FID.get(first_detection['band'], 0) if first_detection is not None else 0,
-            'magpsf': float(first_detection['magnitude']) if first_detection is not None else -999.,
-            'sigmapsf': float(first_detection['e_magnitude']) if first_detection is not None else -999.,
-            'band': first_detection['band'][-1] if first_detection is not None else '',
-            'diffmaglim': float(first_detection['limiting_magnitude']) if first_detection is not None else -999.,
-            'isdiffpos': bool(first_detection['detected'] > 0.5) if first_detection is not None else False,
-            'psfFlux': psfFlux if bool(first_detection['detected'] > 0.5) else -999.,
-            'psfFluxErr': psfFluxErr if bool(first_detection['detected'] > 0.5) else -999.,
-            'snr': float(first_detection['magnitude'] / first_detection['e_magnitude']) if first_detection is not None else 0,
-        },
-        'prv_candidates': [],
-        'fp_hists': [],
+
+def build_parameters(row, av_mw=0.0):
+    return {
+        'av':               row['av'],
+        'av_mw':            av_mw,
+        'redshift':         row['z'],
+        't0_mjd_transient': row['t0'],
+        'ra':               row['ra'],
+        'dec':              row['dec'],
+        't0':               row['t0'],
     }
 
-    for _, row in df[df['detected'] > 0.5].reset_index(drop=True).iterrows():
-        psfFlux, psfFluxErr = redback.utils.abmag_to_flux_density_and_error_inmjy(
-            row['magnitude'], row['e_magnitude'])
-        psfFlux = float(psfFlux) * 1e6
-        psfFluxErr = float(psfFluxErr) * 1e6
-        output_data['prv_candidates'].append({
-            'jd': row['time'] + 2400000.5,
-            'fid': BAND_TO_FID.get(row['band'], 0),
-            'ra': ra,
-            'dec': dec,
-            'magpsf': float(row['magnitude']) if bool(row['detected'] > 0.5) else -999.,
-            'sigmapsf': float(row['e_magnitude']) if bool(row['detected'] > 0.5) else -999.,
-            'band': row['band'][-1],
-            'diffmaglim': float(row['limiting_magnitude']),
-            'isdiffpos': bool(row['detected'] > 0.5),
-            'psfFlux': psfFlux if bool(row['detected'] > 0.5) else -999.,
-            'psfFluxErr': psfFluxErr if bool(row['detected'] > 0.5) else -999.,
-            'snr': float(row['magnitude'] / row['e_magnitude']) if bool(row['detected'] > 0.5) else 0,
+
+def build_afterglow_kwargs(row, jettype, cosmo):
+    kwargs = {
+        'base_model': jettype,
+        'cosmology':  cosmo,
+        'thv':        row['thv'],
+        'thc':        row['thc'],
+        'p':          row['p'],
+        'loge0':      row['loge0'],
+        'g0':         row['Gamma_0'],
+        'logepse':    row['logepse'],
+        'logepsb':    row['logepsB'],
+        'ksin':       1.,
+    }
+    if jettype == 'vegas_tophat':
+        kwargs.update({
+            'lognism':         row['logn0'],
+            'loga':            row['loga'],
+            'reverse_shock':   row['reverse_shock'],
+            'reverse_logepse': row['logepse_rvs'],
+            'reverse_logepsb': row['logepsB_rvs'],
+            'reverse_p':       row['p_rvs'],
+            'duration':        row['duration'],
         })
+    else:
+        kwargs['logn0'] = row['logn0']
+    if jettype == 'tophat_redback':
+        kwargs['xiN'] = row['xin']
+    if jettype == 'powerlawcore':
+        kwargs.update({'beta': row['beta'], 'thw': row['thw']})
+    return kwargs
 
-    for _, row in df[~df['magnitude'].isna()].reset_index(drop=True).iterrows():
-        psfFlux, psfFluxErr = redback.utils.abmag_to_flux_density_and_error_inmjy(
-            row['magnitude'], row['e_magnitude'])
-        psfFlux = float(psfFlux) * 1e6
-        psfFluxErr = float(psfFluxErr) * 1e6
-        output_data['fp_hists'].append({
-            'jd': row['time'] + 2400000.5,
-            'fid': BAND_TO_FID.get(row['band'], 0),
-            'ra': ra,
-            'dec': dec,
-            'magpsf': float(row['magnitude']) if not np.isnan(row['magnitude']) else -999.,
-            'sigmapsf': float(row['e_magnitude']) if not np.isnan(row['e_magnitude']) else -999.,
-            'band': row['band'][-1],
-            'diffmaglim': float(row['limiting_magnitude']),
-            'isdiffpos': psfFluxErr > 0,
-            'psfFlux': psfFlux if not np.isnan(psfFlux) else -999.,
-            'psfFluxErr': psfFluxErr if not np.isnan(psfFluxErr) else -999.,
-            'snr': float(row['magnitude'] / row['e_magnitude']) if not np.isnan(row['magnitude'] / row['e_magnitude']) else -999.,
-        })
 
-    with open(filename, 'w') as f:
-        json.dump(output_data, f, indent=2)
+# ---------------------------------------------------------------------------
+# Setup helpers
+# ---------------------------------------------------------------------------
 
-if __name__ == "__main__":
+def _register_argus_filters():
+    import sncosmo
+    data_dir = os.path.join(os.path.dirname(__file__), 'data')
+    for band in ('g', 'r'):
+        df = pd.read_parquet(os.path.join(data_dir, f'argus_{band}_wav.parquet'))
+        df = df[df.throughput > 1e-4]
+        sncosmo.register(sncosmo.Bandpass(
+            df['wavelength_nm'].values, df['throughput'].values,
+            name=f'argus_{band}', wave_unit=u.nm,
+        ), force=True)
+
+
+def _load_pointings(surveys, pointing_dbs, data_dir):
+    if pointing_dbs is not None and len(pointing_dbs) == len(surveys):
+        return {s: pd.read_parquet(db) if db is not None else None
+                for s, db in zip(surveys, pointing_dbs)}
+    result = {}
+    for survey in surveys:
+        path = os.path.join(data_dir, 'pointing_dbs', f'{survey}_pointings_db.parquet')
+        log.info('Checking for pointing database: %s', path)
+        result[survey] = pd.read_parquet(path) if os.path.exists(path) else None
+    return result
+
+
+def _time_overlap(pointings):
+    tmin, tmax = -np.inf, np.inf
+    for df in pointings.values():
+        if df is not None:
+            tmin = max(tmin, df['expMJD'].min())
+            tmax = min(tmax, df['expMJD'].max())
+    if tmin >= tmax:
+        raise ValueError('No overlapping time range between pointing databases.')
+    return tmin, tmax
+
+
+def _prepare_population(model_df, tbounds, coord_range):
+    """Fill default columns, derive physical quantities, assign sky positions and MW extinction."""
+    
+    defaults = {
+        'eta': 0.15, 'peak_mag': -np.inf, 'thv': 0., 'loga': -np.inf,
+        'thw': 0.5, 'beta': 1.0, 'ksin': 1.0, 'logepse_rvs': -1.0, 'logepsB_rvs': -1.0,
+        'p_rvs': 2.5, 'xin': 1.0, 'reverse_shock': False, 'logduration': 1.0,
+    }
+    for col, val in defaults.items():
+        if col not in model_df.columns:
+            model_df[col] = val
+    model_df['thc']      = 10 ** model_df['logthc']
+    model_df['loge0']    = np.log10(model_df['Eiso'] * (1 - model_df['eta']) / model_df['eta'])
+    model_df['duration'] = 10 ** model_df['logduration']
+    if 't0' not in model_df.columns:
+        model_df['t0'] = np.random.uniform(tbounds[0], tbounds[1], size=len(model_df))
+    if 'ra' not in model_df.columns or 'dec' not in model_df.columns:
+        model_df['ra'] = np.random.uniform(coord_range[0], coord_range[1], size=len(model_df))
+        model_df['dec'] = np.degrees(np.arccos(np.random.uniform(
+            np.cos(np.radians(coord_range[3])), np.cos(np.radians(coord_range[2])),
+            size=len(model_df),
+        )))
+
+    return model_df
+
+
+def _init_parquet_writer(tmp_path, final_path, clobber):
+    """Open a Parquet writer, resuming from a previous run if one exists."""
+    if clobber:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        return None, set(), 0
+    src = tmp_path if os.path.exists(tmp_path) else \
+          (final_path if os.path.exists(final_path) else None)
+    if src is None:
+        return None, set(), 0
+    existing = pq.read_table(src)
+    done_ids = set(existing.column('event_id').to_pylist())
+    writer = pq.ParquetWriter(tmp_path, existing.schema)
+    writer.write_table(existing)
+    n = len(done_ids)
+    del existing
+    log.info('Resuming: %d event(s) already written, skipping them.', n)
+    return writer, done_ids, n
+
+
+# ---------------------------------------------------------------------------
+# Simulation classes
+# ---------------------------------------------------------------------------
+
+MODELS = ['mosfit_kilonova', 'afterglow_models_sed', 'afterglow_kilonova_sed']
+
+KILONOVA_ARGUMENTS = ['mej_1', 'vej_1', 'kappa_1', 'temperature_floor_1',
+                      'mej_2', 'vej_2', 'kappa_2', 'temperature_floor_2',
+                      'mej_3', 'vej_3', 'kappa_3', 'temperature_floor_3',
+                      'kappa_gamma']
+
+SURVEY_FOVS = {'ztf': 47.0, 'ls4': 20., 'lsst': 9.6, 'argus': 50000.}
+LIMMAGS     = {
+    'lsst': 25., 'ztf': 22., 'argus': 21.,
+    'argus15min': 23.5, 'argus60min': 23.5, 'argus720min': 24.5,
+}
+
+
+class Simulation:
+    """Afterglow/kilonova population simulation.
+
+    Usage:
+        sim = Simulation('afterglow_kilonova_sed', surveys=['lsst', 'ztf'], ...)
+        sim.load_population('grb_population.parquet').simulate()
+
+    Attributes
+    ----------
+    population : list[dict]
+        One dict per event. Set by load_population() or assigned directly.
+    """
+
+    def __init__(self, model, surveys, endtransienttime=30., jettype='vegas_tophat',
+                 stacking_interval=None, coord_range=None, clobber=False, plot=False,
+                 pointing_dbs=None, cosmo=FlatLambdaCDM(H0=70, Om0=0.3)):
+        if model not in MODELS:
+            raise ValueError(f'Unknown model {model!r}. Choose from: {MODELS}')
+        self.model             = model
+        self.surveys           = surveys
+        self.endtransienttime  = endtransienttime
+        self.jettype           = jettype
+        self.stacking_interval = stacking_interval
+        self.coord_range       = coord_range or [0, 360, -20, 90]
+        self.clobber           = clobber
+        self.plot              = plot
+        self.cosmo             = cosmo
+        self.cadence           = (str(int(stacking_interval * u.day.to(u.min))) + 'min'
+                                  if stacking_interval else '')
+        self.outdir            = f"{'-'.join(surveys)}{self.cadence}_simulations/"
+        self.sfd               = SFDQuery()
+
+        if 'argus' in surveys:
+            _register_argus_filters()
+
+        os.makedirs(self.outdir, exist_ok=True)
+        self.pointings = _load_pointings(surveys, pointing_dbs, os.path.dirname(__file__))
+        self.tbounds   = _time_overlap(self.pointings)
+        self.population: list[dict] = []
+
+    # --- Population loading ------------------------------------------------
+
+    def load_population(self, parquet_path):
+        """Read, prepare, and store the GRB population from a Parquet file."""
+        if not os.path.exists(f"{self.outdir}/{self.model}_parameters.parquet") and not self.clobber:
+            log.info('Loading population from %s', parquet_path)
+            model_df = _prepare_population(
+                pd.read_parquet(parquet_path).set_index('grb_index'),
+                self.tbounds, self.coord_range,
+            )
+            model_df.reset_index().to_parquet(f"{self.outdir}/{self.model}_parameters.parquet", index=False)
+        else:
+            log.info('Loading prepared population from %s', f"{self.outdir}/{self.model}_parameters.parquet")
+            model_df = pd.read_parquet(f"{self.outdir}/{self.model}_parameters.parquet").set_index('grb_index')
+        self.population = model_df.reset_index().to_dict('records')
+        log.info('Loaded and prepared %d events.', len(self.population))
+        return self
+
+    # --- Model kwargs dispatch ---------------------------------------------
+
+    def _build_model_kwargs(self, row: dict) -> dict:
+        if self.model == 'mosfit_kilonova':
+            return build_kilonova_kwargs(row)
+        if self.model == 'afterglow_models_sed':
+            return build_afterglow_kwargs(row, self.jettype, self.cosmo)
+        # afterglow_kilonova_sed
+        return {
+            'afterglow_kwargs': build_afterglow_kwargs(row, self.jettype, self.cosmo),
+            'kilonova_kwargs':  build_kilonova_kwargs(row),
+        }
+
+    # --- Per-survey simulation ---------------------------------------------
+
+    def _check_detectability(self, row: dict, survey: str) -> bool:
+        """Quick check if the event could be detectable in the survey, to skip expensive sim if not."""
+
+        if ~row['on_axis'] and row['z'] > 0.2:
+            return False  # Off-axis events at high z are undetectable in optical
+
+        lim = LIMMAGS.get(survey + self.cadence, LIMMAGS.get(survey))
+        if self.pointings[survey] is None:
+            return False
+        future = self.pointings[survey][self.pointings[survey]['expMJD'] > row['t0']]
+        if future.empty:
+            return False
+        t_min = (future['expMJD'] - row['t0']).min()
+        if t_min > self.endtransienttime:
+            return False
+        t_check = np.linspace(t_min, self.endtransienttime, 30) * u.day
+
+        if self.model == 'mosfit_kilonova' or self.model == 'afterglow_kilonova_sed':
+            kn_check = model_flux(t_check, np.array([616.6]*len(t_check)) * u.nm, row, model_type='kilonova', base_model='mosfit_kilonova', cosmo=self.cosmo)
+        else:
+            kn_check = np.zeros(len(t_check))
+
+        if self.model == 'afterglow_models_sed' or self.model == 'afterglow_kilonova_sed':
+            ag_check = model_flux(
+                t_check, np.array([616.6]*len(t_check)) * u.nm,
+                pd.Series(row), model_type='afterglow', base_model=self.jettype, cosmo=self.cosmo,
+            )
+        else:            
+            ag_check = np.zeros(len(t_check))
+
+        mag_check = ((ag_check + kn_check) * u.mJy).to(u.ABmag).value
+
+        if np.min(mag_check) > lim:
+            return False
+        if lim is not None and t_min > t_check[np.argmin(mag_check)].value:
+            if mag_check[0] > lim:
+                return False
+        return True
+
+    def _run_survey(self, survey: str, row: dict):
+        """Simulate one event in one survey; return sim object or None."""
+        model_index = row['grb_index']
+
+        if not self._check_detectability(row, survey):
+            log.debug('Event %s not detectable in %s, skipping.', model_index, survey)
+            return None
+        
+        coords = SkyCoord(ra=row['ra'] * u.deg, dec=row['dec'] * u.deg, frame='fk5')
+        av_mw = 2.742 * float(self.sfd(coords))
+        row['av_mw'] = av_mw
+
+        sim = SimulateOpticalTransient(
+            model=self.model,
+            parameters=build_parameters(row, av_mw=av_mw),
+            pointings_database=self.pointings[survey],
+            survey=None,
+            model_kwargs=self._build_model_kwargs(row),
+            end_transient_time=self.endtransienttime,
+            snr_threshold=5.0,
+            survey_fov_sqdeg=SURVEY_FOVS[survey],
+            stacking_interval=self.stacking_interval,
+        )
+        obs = sim.observations
+        sim.observations['detected'] = (
+            (obs['time (days)'] > 0) & (obs['e_magnitude'] < 0.2)
+        ).astype(float)
+        return sim if sim.observations['detected'].any() else None
+
+    # --- Main loop ---------------------------------------------------------
+
+    def simulate(self, output_path=None):
+        """Simulate the full population and write results to Parquet."""
+        parquet_path = output_path or \
+            f'{self.outdir}/{self.model}_all_simulated_observations.parquet'
+        parquet_tmp  = parquet_path + '.inprogress'
+        pq_writer, done_ids, n_written = _init_parquet_writer(
+            parquet_tmp, parquet_path, self.clobber
+        )
+        log.info('Starting simulation for %d events across surveys: %s',
+                 len(self.population), ', '.join(self.surveys))
+        for row in tqdm.tqdm(self.population):
+            event_id = f'{self.model}_{row["grb_index"]}'
+            if event_id in done_ids:
+                continue
+
+            sims = {s: self._run_survey(s, row) for s in self.surveys}
+
+            if not any(s is not None for s in sims.values()):
+                log.debug('Event %s not detected in any survey, skipping.', row['grb_index'])
+                continue
+
+            sims_df = pd.concat(
+                [sim.observations.assign(survey=s) for s, sim in sims.items() if sim is not None],
+                ignore_index=True,
+            ).assign(event_id=event_id)
+
+            table = pa.Table.from_pandas(sims_df, preserve_index=False)
+            if pq_writer is None:
+                pq_writer = pq.ParquetWriter(parquet_tmp, table.schema)
+            pq_writer.write_table(table)
+            n_written += 1
+
+            if self.plot:
+                fig, _ = plot_lightcurve(
+                    *(sims.get(s) for s in ('ztf', 'lsst', 'ls4', 'argus')),
+                    row=row, model=self.model,
+                    jettype=self.jettype, cosmo=self.cosmo,
+                )
+                fig.savefig(
+                    f'{self.outdir}/{self.model}_event_{row["grb_index"]}_lightcurve.png',
+                    bbox_inches='tight', dpi=100,
+                )
+                plt.close(fig)
+
+        log.info('Simulation complete.')
+        if pq_writer is None or n_written == 0:
+            log.warning('No events were detected in any survey.')
+            return
+        pq_writer.close()
+        os.replace(parquet_tmp, parquet_path)
+        log.info('Saved %d event(s) to %s', n_written, parquet_path)
+
+
+# ---------------------------------------------------------------------------
+
+if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('--seed', type=int, default=12345, help='Random seed for simulation')
-    parser.add_argument('--num_events', type=int, default=10, help='Number of events to simulate')
-    parser.add_argument('--model', type=str, default='afterglow_kilonova_sed', help='Transient model to use')
-    parser.add_argument('--surveys', type=str, nargs='+', default=['lsst'], help='Surveys to simulate observations for')
-    parser.add_argument('--clobber', action='store_true', help='Clobber existing simulation files', default=False)
-    parser.add_argument('--plot', action='store_true', help='Plot lightcurves', default=False)
-    parser.add_argument('--model_parameters', type=str, default=None, help='Path to CSV file with model parameters. If not provided, default distributions will be used.')
-    parser.add_argument('--save_json', action='store_true', help='Save simulation results to JSON files', default=False)
-    parser.add_argument('--pointing_dbs', type=str, nargs='+', help='Paths to existing pointing databases for surveys (ztf, ls4, lsst, argus). If not provided, new pointings will be generated.')
-    parser.add_argument('--stacking_interval', type=float, default=None, help='If provided, the interval in days within which to stack observations.')
-    parser.add_argument('--jettype', type=str, default='vegas_tophat', help='Type of jet to use in the afterglow model')
-    parser.add_argument('--reverse_shock', action='store_true', help='Simulate reverse shock.')
-    parser.add_argument('--coord_range', type=float, nargs=4, default=[0,360,-20,90], help='RA and Dec range for random coordinates in format: minRA maxRA minDec maxDec')
-    parser.add_argument('--endtransienttime', type=float, default=30., help='Time in days after which to end the transient simulation')
+    parser.add_argument('--seed',              type=int,   default=12345)
+    parser.add_argument('--model',             type=str,   default='afterglow_kilonova_sed',
+                        choices=MODELS)
+    parser.add_argument('--surveys',           type=str,   nargs='+', default=['lsst'])
+    parser.add_argument('--model_parameters',  type=str,   required=True)
+    parser.add_argument('--pointing_dbs',      type=str,   nargs='+', default=None)
+    parser.add_argument('--jettype',           type=str,   default='vegas_tophat')
+    parser.add_argument('--stacking_interval', type=float, default=None)
+    parser.add_argument('--endtransienttime',  type=float, default=30.)
+    parser.add_argument('--coord_range',       type=float, nargs=4, default=[0, 360, -20, 90],
+                        metavar=('minRA', 'maxRA', 'minDec', 'maxDec'))
+    parser.add_argument('--clobber',       action='store_true', default=False)
+    parser.add_argument('--plot',          action='store_true', default=False)
+    parser.add_argument('--save_json',     action='store_true', default=False)
+    parser.add_argument('--reverse_shock', action='store_true')
+    parser.add_argument('--verbosity', type=str, default='INFO',
+                        choices=['DEBUG', 'INFO', 'WARNING', 'ERROR'])
     args = parser.parse_args()
 
-    np.random.seed(args.seed)
-    cosmo = FlatLambdaCDM(H0=70, Om0=0.3)
-
-    if args.model not in ['mosfit_kilonova', 'afterglow_models_sed', 'afterglow_kilonova_sed']:
-        raise ValueError(f"Model {args.model} not recognized. Please choose from 'mosfit_kilonova', 'afterglow_models_sed', or 'afterglow_kilonova_sed'.")
-    
-    survey_fovs = {
-        'ztf': 47.0,   # ZTF FOV in square degrees
-        'ls4': 20.,    # LS4 FOV in square degrees
-        'lsst': 9.6,   # LSST FOV in square degrees
-        'argus': 50000. # Placeholder for Argus FOV in square degrees
-    }
-    if 'argus' in args.surveys:
-        import sncosmo
-        argus_g = pd.read_parquet("argussim_data/argus_g_wav.parquet")
-        argus_r = pd.read_parquet("argussim_data/argus_r_wav.parquet")
-        argus_g = argus_g[argus_g.throughput > 1e-4]
-        argus_r = argus_r[argus_r.throughput > 1e-4]
-        sncosmo.register(
-            sncosmo.Bandpass(
-                argus_g['wavelength_nm'].values,
-                argus_g['throughput'].values,
-                name='argus_g',
-                wave_unit=u.nm
-            ),force=True
-        )
-        sncosmo.register(
-            sncosmo.Bandpass(
-                argus_r['wavelength_nm'].values,
-                argus_r['throughput'].values,
-                name='argus_r',
-                wave_unit=u.nm
-            ),force=True
-        )
-        del argus_g
-        del argus_r
-    cadence = str(int(args.stacking_interval*u.day.to(u.min))) + 'min' if args.stacking_interval is not None else ''
-    outdir = f"{'-'.join(args.surveys)}{cadence}_simulations/"
-    limmags = {
-        'lsst': 25.,
-        'ztf': 22.,
-        'argus': 21.,
-        'argus15min': 23.5,
-        'argus60min': 23.5,
-        'argus720min': 24.5,
-    }
-
-    if args.pointing_dbs is not None and len(args.pointing_dbs) == len(args.surveys):
-        pointings = {survey: pd.read_parquet(db) if db is not None else None for survey, db in zip(args.surveys, args.pointing_dbs)}
-    else:
-        pointings = {}
-        for survey in args.surveys:
-            print(f"Checking for existing pointing database for {survey} at {os.path.dirname(__file__) + f'/pointing_dbs/{survey}_pointings_db.parquet'}")
-            if not os.path.exists(os.path.dirname(__file__) + f"/pointing_dbs/{survey}_pointings_db.parquet"):
-                pointings[survey] = None
-            else:
-                pointings[survey] = pd.read_parquet(os.path.dirname(__file__) + f"/pointing_dbs/{survey}_pointings_db.parquet")
-
-    tbounds = [-np.inf, np.inf]
-    for pointing in list(pointings.values()):
-        tbounds[0] = max(tbounds[0],pointing['expMJD'].min())
-        tbounds[1] = min(tbounds[1],pointing['expMJD'].max())
-    if tbounds[0] >= tbounds[1]:
-        raise ValueError("No overlapping time range between pointing databases. Please provide pointing databases with overlapping time ranges or set --pointing_dbs to None to generate new pointings.")
-
-    # Load model parameters from CSV file
-    print(f"Loading model parameters from {args.model_parameters}")
-    model_df = pd.read_csv(args.model_parameters)
-    model_df = model_df.set_index('grb_index')
-    args.num_events = len(model_df)
-    eta = 0.15
-    
-    # Extract parameters from the dataframe
-    peak_mags = model_df['peak_mag'].values if 'peak_mag' in model_df.columns else [-np.inf]*len(model_df)
-    z_arr = model_df['z'].values
-    av_arr = model_df['av'].values
-    t0_arr = np.random.uniform(tbounds[0], tbounds[1], size=len(model_df)) if 't0' not in model_df.columns else model_df['t0'].values
-    thc = 10**model_df['logthc'].values
-    thv = model_df['thv'].values if 'thv' in model_df.columns else [0.]*len(model_df)
-    p = model_df['p'].values
-    loge0 = np.log10(model_df['Eiso'].values*(1-eta)/eta)
-    logn0 = model_df['logn0'].values
-    loga = model_df['loga'].values if 'loga' in model_df.columns else [-np.inf]*len(model_df)
-    g0 = model_df['Gamma_0'].values
-    logepse = model_df['logepse'].values
-    logepsb = model_df['logepsB'].values
-    ksin = model_df['ksin'].values if 'ksin' in model_df.columns else [1.0]*len(model_df)
-    logepse_rvs = model_df['logepse_rvs'].values if 'logepse_rvs' in model_df.columns else [-1.0]*len(model_df)
-    logepsb_rvs = model_df['logepsB_rvs'].values if 'logepsB_rvs' in model_df.columns else [-1.0]*len(model_df)
-    p_rvs = model_df['p_rvs'].values if 'p_rvs' in model_df.columns else [2.5]*len(model_df)
-    duration = 10**model_df['logduration'].values if 'logduration' in model_df.columns else [10.0]*len(model_df)
-    xin = model_df['xin'].values if 'xin' in model_df.columns else [1.0]*len(model_df)
-    reverse_shock = model_df['reverse_shock'].values if 'reverse_shock' in model_df.columns else [True]*len(model_df)
-
-    if 'ra' in model_df.columns and 'dec' in model_df.columns:
-        coords = list(zip(model_df['ra'].values, model_df['dec'].values))
-    else:
-        coords = [(
-            np.random.uniform(args.coord_range[0], args.coord_range[1]), 
-            np.arccos(np.random.uniform(np.cos(np.radians(args.coord_range[3])), np.cos(np.radians(args.coord_range[2])))) * 180 / np.pi
-            ) for _ in range(len(model_df))]
-    
-    if 'beta' in model_df.columns:
-        beta = model_df['beta'].values
-    else:
-        beta = np.random.uniform(1.0, 6.0, size=len(model_df))
-    
-    if 'thw' in model_df.columns:
-        thw = model_df['thw'].values
-    else:
-        thw = [np.random.uniform(thc[i], np.pi/2) for i in range(len(model_df))]
-    
-    model_df = model_df.assign(
-        t0 = t0_arr,
-        ra = [coord[0] for coord in coords],
-        dec = [coord[1] for coord in coords]
+    logging.basicConfig(
+        level=getattr(logging, args.verbosity.upper(), logging.INFO),
+        format='%(asctime)s %(levelname)s %(message)s',
+        datefmt='%H:%M:%S',
     )
-    
-    os.makedirs(os.path.dirname(outdir), exist_ok=True)
-    if args.clobber or not os.path.exists(f'{outdir}/{args.model}_model_parameters.csv'):
-        model_df.reset_index().to_csv(f'{outdir}/{args.model}_model_parameters.csv', index=False)
-    elif os.path.exists(f'{outdir}/{args.model}_model_parameters.csv'):
-        model_df.reset_index().to_csv(f'{outdir}/{args.model}_model_parameters.csv', mode='a', header=False, index=False)
+    logging.getLogger('redback').setLevel(logging.WARNING)
 
-    # Kilonova parameters
-    parameters_kn = {
-        'base_model': 'mosfit_kilonova',
-        'mej_1': 0.020,
-        'vej_1': 0.266,
-        'kappa_1': 0.5,
-        'temperature_floor_1': 674.0,
-        'mej_2': 0.047,
-        'vej_2': 0.152,
-        'kappa_2': 3.0,
-        'temperature_floor_2': 1308.0,
-        'mej_3': 0.011,
-        'vej_3': 0.137,
-        'kappa_3': 10,
-        'temperature_floor_3': 3745.0,
-        'kappa_gamma': 10.0,
-    }
+    np.random.seed(args.seed)
 
-    model_kwargs = {
-        'afterglow_kwargs': {},
-        'kilonova_kwargs': parameters_kn,
-    }
-    
-    detected = [{}]*args.num_events
-    _parquet_path = f'{outdir}/{args.model}_all_simulated_observations.parquet'
-    _parquet_tmp  = _parquet_path + '.inprogress'
-    _pq_writer = None
-    _n_written = 0
-    _done_ids = set()
-
-    if args.clobber:
-        if os.path.exists(_parquet_tmp):
-            os.remove(_parquet_tmp)
-    else:
-        # Prefer a previous in-progress file (interrupted run) over the
-        # finished file — it may contain more events already processed.
-        _resume_src = _parquet_tmp if os.path.exists(_parquet_tmp) else \
-                      (_parquet_path if os.path.exists(_parquet_path) else None)
-        if _resume_src is not None:
-            _existing = pq.read_table(_resume_src)
-            _done_ids = set(_existing.column('event_id').to_pylist())
-            _pq_writer = pq.ParquetWriter(_parquet_tmp, _existing.schema)
-            _pq_writer.write_table(_existing)
-            _n_written = len(_done_ids)
-            del _existing
-            print(f"Resuming: {_n_written} event(s) already written, skipping them.")
-
-    model_indices = model_df.index
-    for model_index,i in zip(model_indices,range(args.num_events)):
-        if f"{args.model}_{model_index}" in _done_ids:
-            continue
-        z = z_arr[i]
-        av = av_arr[i]
-        t0 = t0_arr[i]
-        ra, dec = coords[i]
-
-        # Extinction in the Milky Way
-        coordinates = SkyCoord(ra=ra*u.deg,dec=dec*u.deg, frame='fk5')
-        sfd = SFDQuery()
-        mw_ebv = float(sfd(coordinates))
-        av_sfd = 2.742 * mw_ebv
-
-        parameters = {
-            'av': av,
-            'av_mw': av_sfd,
-            'redshift': z,
-            't0_mjd_transient': t0,
-            'ra': ra,
-            'dec': dec,
-            't0': t0
-        }
-        
-        model_kwargs['afterglow_kwargs'].update({
-            'base_model': args.jettype,
-            'cosmology': cosmo,
-            'thv': 0.,
-            'thc': thc[i],
-            'p': p[i],
-            'loge0': loge0[i],
-            'g0': g0[i],
-            'logepse': logepse[i],
-            'logepsb': logepsb[i],
-            'ksin': 1.
-        })
-
-        if args.jettype == 'vegas_tophat':
-            model_kwargs['afterglow_kwargs'].update({
-                'lognism': logn0[i],
-                'loga': loga[i],
-                'reverse_shock': reverse_shock[i],
-                'reverse_logepse': logepse_rvs[i],
-                'reverse_logepsb': logepsb_rvs[i],
-                'reverse_p': p_rvs[i],
-                'duration': duration[i]
-            })
-        else:
-            model_kwargs['afterglow_kwargs'].update({
-                'logn0': logn0[i]
-            })
-
-        if args.jettype == 'tophat_redback':
-            model_kwargs['afterglow_kwargs'].update({
-                'xiN': xin[i],
-            })
-
-        if args.jettype == 'powerlawcore':
-            model_kwargs['afterglow_kwargs'].update({
-                'beta': beta[i],
-                'thw': thw[i],
-            })
-
-        if args.model == 'mosfit_kilonova':
-            model_kwargs_in = model_kwargs['kilonova_kwargs']
-        elif args.model == 'afterglow_models_sed':
-            model_kwargs_in = model_kwargs['afterglow_kwargs']
-        elif args.model == 'afterglow_kilonova_sed':
-            model_kwargs_in = model_kwargs
-        
-        sims = {}
-        for survey in args.surveys:
-            if pointings[survey] is None:
-                sims[survey] = None
-                continue
-            if survey + cadence in limmags.keys():
-                if peak_mags[i] > limmags[survey + cadence]:
-                    print(f"Event {model_index} is too faint for {survey + cadence}, skipping simulation for this survey.")
-                    sims[survey] = None
-                    continue
-            t_min = np.min(pointings[survey][pointings[survey]['expMJD'] > t0]['expMJD'] - t0)
-            if t_min > args.endtransienttime:
-                print(f"Event {model_index} has no pointings in {survey} within {args.endtransienttime} days of the transient start time, skipping simulation for this survey.")
-                sims[survey] = None
-                continue
-            if t_min > (model_df.iloc[i]['peak_time'] + 60.)/(24*60*60):
-                if vegas_check(t_min*u.day,616.6*u.nm,model_df.iloc[i]) > limmags[survey + cadence]:
-                    print(f"Event {model_index} is too faint for {survey + cadence}, skipping simulation for this survey.")
-                    sims[survey] = None
-                    continue
-            sims[survey] = SimulateOpticalTransient(
-                model=args.model,
-                parameters=parameters, pointings_database=pointings[survey],
-                survey=None, model_kwargs=model_kwargs_in,
-                end_transient_time=args.endtransienttime, snr_threshold=5.0,
-                survey_fov_sqdeg=survey_fovs[survey],
-                stacking_interval=args.stacking_interval
-            )
-            sims[survey].observations['detected'] = [
-                1. if (
-                        time > 0.
-                    ) & (
-                        magerr < 0.2
-                    ) else 0. for time,magerr in zip(
-                        sims[survey].observations['time (days)'],
-                        sims[survey].observations['e_magnitude']
-                    )
-            ]
-        for survey in args.surveys:
-            if sims[survey] is None:
-                detected[i][survey] = False
-            else:
-                detected[i][survey] = np.any(sims[survey].observations['detected']>0.5)
-                if ~detected[i][survey]:
-                    sims[survey] = None
-
-        if not any(detected[i].values()):
-            print(f"Event {model_index} not detected in any survey, skipping.")
-            continue
-
-        sims_df = pd.concat([sims[survey].observations.assign(survey=survey) if sims[survey] is not None else pd.DataFrame() for survey in args.surveys])
-        sims_df = sims_df.assign(event_id=f"{args.model}_{model_index}")
-        _table = pa.Table.from_pandas(sims_df, preserve_index=False)
-        if _pq_writer is None:
-            _pq_writer = pq.ParquetWriter(_parquet_tmp, _table.schema)
-        _pq_writer.write_table(_table)
-        _n_written += 1
-
-        if args.save_json:
-            save_json(sims_df.reset_index(drop=True), f'{outdir}/{args.model}_{model_index}.json')
-        del sims_df, _table
-        
-        if args.plot:
-            ztf = sims['ztf'] if 'ztf' in sims else None
-            lsst = sims['lsst'] if 'lsst' in sims else None
-            ls4 = sims['ls4'] if 'ls4' in sims else None
-            argus = sims['argus'] if 'argus' in sims else None
-            model_survey = sims['model_survey'] if 'model_survey' in sims else None
-            fig, ax = plot_lightcurve(ztf, lsst, ls4, argus)
-            fig.savefig(f'{outdir}/{args.model}_event_{model_index}_lightcurve.png', bbox_inches='tight', dpi=50)
-            plt.close(fig)
-    print("Simulation complete.")
-    if _pq_writer is None or _n_written == 0:
-        print("No events were detected in any survey. Please change model params or increase number of events.")
-        exit(0)
-    _pq_writer.close()
-    # Atomically promote the in-progress file to the final output.
-    os.replace(_parquet_tmp, _parquet_path)
-    print(f"Saved {_n_written} event(s) to {_parquet_path}")
+    simulation = Simulation(
+        model             = args.model,
+        surveys           = args.surveys,
+        endtransienttime  = args.endtransienttime,
+        jettype           = args.jettype,
+        stacking_interval = args.stacking_interval,
+        coord_range       = args.coord_range,
+        clobber           = args.clobber,
+        plot              = args.plot,
+        pointing_dbs      = args.pointing_dbs,
+    )
+    simulation.load_population(args.model_parameters)
+    simulation.simulate()
