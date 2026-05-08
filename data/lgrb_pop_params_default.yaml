@@ -1,0 +1,69 @@
+# Default long GRB population parameters (Ghirlanda et al. 2022).
+# Units are noted in comments; astropy units are attached by _parse_lgrb_pop_params()
+# when the file is loaded — store plain numbers here.
+
+# GRBFR: Ghirlanda+2022 star-formation-rate model
+GRBFR:
+  p0: 79.0
+  pz1: 3.33
+  pz2: 3.42
+  pz3: 6.21
+
+# Luminosity function (broken power law with redshift evolution)
+Liso:
+  alpha1: 0.97
+  alpha2: 2.21
+  Liso0: 1.0471285480508996e+52   # erg/s  (= 10^52.02)
+  delta: 0.64
+  Lmin: 1.0e+47                    # erg/s
+
+# Ep-Liso power-law correlation (Ep as a function of Liso)
+# X0 in erg/s, Y0 in keV — units attached by _parse_lgrb_pop_params
+Ep-Liso:
+  K: 0.27
+  S: 0.56
+  Sigma: 0.18
+  X0: 3.38e+52    # erg/s
+  Y0: 406.7       # keV
+
+# Ep-Eiso power-law correlation (Ep as a function of Eiso).
+# Inverted in synthesize_population_lgrbs to sample Eiso given Ep.
+# X0 in erg, Y0 in keV — units attached by _parse_lgrb_pop_params
+Ep-Eiso:
+  K: -0.12
+  S: 0.58
+  Sigma: 0.18
+  X0: 9.1e+52     # erg
+  Y0: 406.7       # keV
+
+# Gamma_0-Eiso power-law correlation
+# X0 in erg, Y0 dimensionless — units attached by _parse_lgrb_pop_params
+Gamma_0-Eiso:
+  K: 2.1
+  S: 0.3
+  Sigma: 0.1
+  X0: 1.0e+52     # erg
+  Y0: 1.0         # dimensionless
+
+# theta_j-Eiso power-law correlation
+# X0 in erg, Y0 in rad — units attached by _parse_lgrb_pop_params
+theta_j-Eiso:
+  K: 9.65
+  S: -0.203
+  Sigma: 0.1
+  X0: 1.0         # erg
+  Y0: 1.0         # rad
+
+# Duration factor f: t_duration = f * (Eiso / Liso); drawn from a normal distribution
+f:
+  loc: 3.0
+  scale: 0.23
+
+# Band function spectral indices; drawn from normal distributions
+prompt_alpha:
+  loc: -1.0
+  scale: 0.1
+
+prompt_beta:
+  loc: -2.3
+  scale: 0.1
