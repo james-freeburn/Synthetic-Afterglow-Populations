@@ -123,7 +123,11 @@ if __name__ == "__main__":
                 'fade_rate_gt_03': fade_rate_gt_03,
             }, axis=1).fillna(False).reset_index()
             combined_sim = pd.merge(
-                afterglow_models_pop, masks, left_on='event_id', right_on='event_id', how='left',
+                afterglow_models_pop,
+                masks.assign(
+                    grb_index=masks['event_id'].str.rsplit('_', n=1).str[-1].astype(int)
+                ).drop(columns='event_id'),
+                on='grb_index', how='left',
             )
             combined_sim = pd.concat([combined_sim, grbpopulation_pop[~grbpopulation_pop.grb_index.isin(combined_sim['grb_index'])]])
             combined_sim[masks.columns] = combined_sim[masks.columns].apply(
