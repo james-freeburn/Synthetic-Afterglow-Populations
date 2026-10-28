@@ -87,7 +87,7 @@ def make_radio_lcs(row, t, nu, thresh=0.):
     observer = Observer(
         lumi_dist=row.d_L, 
         z=row.z, 
-        theta_obs=0.
+        theta_obs=row.thv
         )
     
     model = Model(
