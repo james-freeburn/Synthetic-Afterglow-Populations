@@ -1,0 +1,45 @@
+# Default SGRB parameter distributions.
+# Replicates the original hardcoded values in generate_sgrb_parameters().
+#
+# Supported distributions:
+#   uniform    : lower, upper
+#   fixed      : value  (use null for NaN)
+#   normal     : mean, std
+#   lognorm    : shape, scale  (loc fixed at 0)
+#   lognorm_fit: no keys — fits lognormal to the bundled GRB extinction data
+
+logn0:
+  distribution: uniform
+  lower: -3.0
+  upper: -1.0
+
+logepse:
+  distribution: fixed
+  value: -1.0
+
+logepsB:
+  distribution: fixed
+  value: -2.0
+
+# log10(theta_c) in radians; bounds = log10(6 deg) to log10(20 deg)
+logthc:
+  distribution: uniform
+  lower: -0.9799  # log10(6 * pi / 180)
+  upper: -0.4572  # log10(20 * pi / 180)
+
+p:
+  distribution: uniform
+  lower: 2.2
+  upper: 2.8
+
+logRb:
+  distribution: fixed
+  value: null  # NaN — no reverse shock
+
+logduration:
+  distribution: fixed
+  value: null  # NaN
+
+av:
+  distribution: fixed
+  value: 0.0

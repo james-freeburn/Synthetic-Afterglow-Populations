@@ -1,0 +1,42 @@
+# Default short GRB population parameters.
+
+# GRBFR: Cole+2001 star-formation-rate model
+GRBFR:
+  zp: 2.3
+  p1: 2.8
+  p2: 3.5
+
+# Ep broken power-law distribution (Ghirlanda et al. 2009)
+# All energies in keV
+Ep:
+  alpha1: 0.53
+  alpha2: 4.0
+  Epb: 1600.0     # keV
+
+# Liso-Ep power-law correlation; X0 in keV, Y0 in erg/s (plain numbers)
+Ep-Liso:
+  K: 0.034
+  S: 0.84
+  Sigma: 0.2
+  Y0: 670.0       # keV
+  X0: 1.0e+52     # erg/s
+
+# Eiso-Ep power-law correlation; X0 in keV, Y0 in erg (plain numbers)
+Ep-Eiso:
+  K: 0.042
+  S: 0.91
+  Sigma: 0.2
+  Y0: 670.0       # keV
+  X0: 1.0e+51     # erg
+
+# Fixed / scalar population parameters
+Gamma_0: 500.0
+thj_min_deg: 3.0
+thj_max_deg: 6.0
+
+# duration_rest = duration_factor * (Eiso / Liso)
+duration_factor: 2.0
+
+# Band function spectral indices (fixed for sGRBs)
+prompt_alpha: -0.6
+prompt_beta: -2.5

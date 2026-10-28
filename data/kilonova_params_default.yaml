@@ -1,0 +1,48 @@
+# Default kilonova (mosfit) parameters for short GRBs.
+# Each key becomes a kn_<key> column in the output CSV.
+# Long GRBs receive NaN for all kn_ columns.
+# Component 1 — blue/lanthanide-poor
+mej_1:
+  distribution: fixed
+  value: 0.020
+vej_1: 
+  distribution: fixed
+  value: 0.266
+kappa_1: 
+  distribution: fixed
+  value: 0.5
+temperature_floor_1:
+  distribution: fixed
+  value: 674.0
+
+# Component 2 — intermediate
+mej_2: 
+  distribution: fixed
+  value: 0.047
+vej_2: 
+  distribution: fixed
+  value: 0.152
+kappa_2: 
+  distribution: fixed
+  value: 3.0
+temperature_floor_2:
+  distribution: fixed
+  value: 1308.0
+
+# Component 3 — red/lanthanide-rich
+mej_3: 
+  distribution: fixed
+  value: 0.011
+vej_3: 
+  distribution: fixed
+  value: 0.137
+kappa_3: 
+  distribution: fixed
+  value: 10
+temperature_floor_3:
+  distribution: fixed
+  value: 3745.0
+
+kappa_gamma: 
+  distribution: fixed
+  value: 10.0
