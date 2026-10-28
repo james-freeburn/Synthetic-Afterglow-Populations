@@ -62,7 +62,7 @@ def check_detectability(row, limmag, wavel):
 
     return pd.Series(d, dtype=object)
 
-def make_radio_lcs(row, t, nu, thresh=0.):
+def make_lightcurve(row, t, nu, thresh=0.):
     medium = ISM(
         n_ism=10**row.logn0
         )
@@ -135,7 +135,22 @@ if __name__ == "__main__":
                         help='Name of observing programme.')
     parser.add_argument('-r', '--radio_lcs',
                         action='store_true',
-                        help='Whether to generate radio light curves.')
+                        help='Generate radio light curves (default: optical).')
+    parser.add_argument('--frequency',
+                        type=float,
+                        help='Light-curve frequency in GHz. Defaults to the --filter wavelength for optical curves.')
+    parser.add_argument('--tmin',
+                        type=float,
+                        default=0.1,
+                        help='Start time in days.')
+    parser.add_argument('--tmax',
+                        type=float,
+                        default=1e3,
+                        help='End time in days.')
+    parser.add_argument('--n-times',
+                        type=int,
+                        default=100,
+                        help='Number of logarithmically spaced times.')
     parser.add_argument('--clobber', 
                         action='store_true', 
                         help='Clobber existing output file', 
@@ -170,19 +185,32 @@ if __name__ == "__main__":
     #     GRB_population.to_csv(out, mode='a', header=False, index=False)
     #     GRB_population[GRB_population.detectable & (GRB_population['z'] <= args.zmax if args.zmax is not None else True)].to_csv(out.replace('.csv', '_detectable.csv'), mode='a', header=False, index=False)
 
-    if args.radio_lcs:
+    if args.tmin <= 0 or args.tmax <= args.tmin or args.n_times < 2:
+        parser.error('--tmin and --tmax must satisfy 0 < tmin < tmax, and --n-times must be at least 2')
+    if args.frequency is not None and args.frequency <= 0:
+        parser.error('--frequency must be greater than zero')
+
+    t = np.geomspace(args.tmin, args.tmax, args.n_times)
+    if args.radio_lcs and args.frequency is None:
         print("Generating radio light curves ... this is gonna take a while ...")
-        t = np.geomspace(0.1, 1e3, 100)
         nu = np.geomspace(7e8, 2e9, 10)
-        t_mesh,nu_mesh = np.meshgrid(t, nu)
+        t_mesh, nu_mesh = np.meshgrid(t, nu)
         t = t_mesh.flatten()
         sortidx = np.argsort(t)
         t = t[sortidx]
         nu = nu_mesh.flatten()[sortidx]
+    else:
+        frequency = args.frequency
+        if frequency is None:
+            frequency = 299792458.0 / args.filter
+        nu = np.full(len(t), frequency * 1e9)
 
-        radio_lcs = pd.concat(
-            GRB_population.apply(
-            lambda row: make_radio_lcs(row, t, nu, thresh=6e-3), axis=1
-            ).values, ignore_index=True
-        )
-        radio_lcs.to_parquet(out.replace(".csv","_radiolcs.parquet"),index=False)
+    lcs = pd.concat(
+        GRB_population.apply(
+            lambda row: make_lightcurve(
+                row, t, nu, thresh=6e-3 if args.radio_lcs else 0.
+            ), axis=1
+        ).values, ignore_index=True
+    )
+    suffix = '_radiolcs.parquet' if args.radio_lcs else '_lcs.parquet'
+    lcs.to_parquet(out.replace('.csv', suffix), index=False)
