@@ -177,7 +177,7 @@ class GRBPopulation:
         self.grbs = pd.DataFrame()
 
     def synthesize_population_lgrbs(self):
-        redshifts = sample_redshifts(self.rng, self.n_events, **self.params['GRBFR'])
+        redshifts = sample_redshifts(self.rng, self.n_events, self.cosmo, **self.params['GRBFR'])
         Liso = 10**sample_Liso(self.rng, redshifts, **self.params['Liso'])*u.erg/u.s
         Ep = generate_correlated(
             self.rng,
@@ -230,7 +230,9 @@ class GRBPopulation:
 
     def synthesize_population_sgrbs(self):
         p = self.sgrb_params
-        redshifts = sample_redshifts(self.rng, self.n_events, GRBFR=GRBFR_C01, **p['GRBFR'])
+        redshifts = sample_redshifts(
+            self.rng, self.n_events, self.cosmo, GRBFR=GRBFR_C01, **p['GRBFR']
+        )
         Ep = sample_Ep_sgrbs(self.rng, self.n_events, **p['Ep'])
         Liso = generate_correlated(
             self.rng,
@@ -310,7 +312,7 @@ def sample_Ep_sgrbs(rng, n_samples, alpha1=0.53, alpha2=4., Epb=1600):
     u = rng.uniform(size=n_samples)
     return inv_cdf(u)
 
-def sample_redshifts(rng,n_samples,GRBFR=GRBFR_G22,**kwargs):
+def sample_redshifts(rng, n_samples, cosmo, GRBFR=GRBFR_G22, **kwargs):
     z = np.linspace(0.01, 10.0, 100)
 
     V = cosmo.comoving_volume(z)
