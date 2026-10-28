@@ -146,28 +146,29 @@ if __name__ == "__main__":
     pop = args.grbpopulation
     out = 'GRB_afterglows_' + args.name + '.csv'
 
-    GRB_population = pd.read_csv(pop)
-    if 'grb_index' not in GRB_population.columns:
-        GRB_population = GRB_population.reset_index(names='grb_index')
-    if args.offaxis == False:
-        GRB_population = GRB_population[
-            (GRB_population.thv <= GRB_population.thj) |
-            (np.sin(GRB_population.thv) <= 1./GRB_population.Gamma_0)
-            ].reset_index(drop=True)
+    GRB_population = pd.read_parquet(pop)
+    #GRB_population = pd.read_csv(pop)
+    # if 'grb_index' not in GRB_population.columns:
+    #     GRB_population = GRB_population.reset_index(names='grb_index')
+    # if args.offaxis == False:
+    #     GRB_population = GRB_population[
+    #         (GRB_population.thv <= GRB_population.thj) |
+    #         (np.sin(GRB_population.thv) <= 1./GRB_population.Gamma_0)
+    #         ].reset_index(drop=True)
 
-    print('Calculating afterglow detectability for', len(GRB_population), 'GRB events.')
-    GRB_population = GRB_population.merge(
-        GRB_population.apply(
-        check_detectability, axis=1, limmag=limmag, wavel=args.filter*u.nm
-    ), left_index=True, right_index=True
-    )
+    # print('Calculating afterglow detectability for', len(GRB_population), 'GRB events.')
+    # GRB_population = GRB_population.merge(
+    #     GRB_population.apply(
+    #     check_detectability, axis=1, limmag=limmag, wavel=args.filter*u.nm
+    # ), left_index=True, right_index=True
+    # )
 
-    if args.clobber or not os.path.exists(out):
-        GRB_population.to_csv(out,index=False)
-        GRB_population[GRB_population.detectable & (GRB_population['z'] <= args.zmax if args.zmax is not None else True)].to_csv(out.replace('.csv', '_detectable.csv'), index=False)
-    else:
-        GRB_population.to_csv(out, mode='a', header=False, index=False)
-        GRB_population[GRB_population.detectable & (GRB_population['z'] <= args.zmax if args.zmax is not None else True)].to_csv(out.replace('.csv', '_detectable.csv'), mode='a', header=False, index=False)
+    # if args.clobber or not os.path.exists(out):
+    #     GRB_population.to_csv(out,index=False)
+    #     GRB_population[GRB_population.detectable & (GRB_population['z'] <= args.zmax if args.zmax is not None else True)].to_csv(out.replace('.csv', '_detectable.csv'), index=False)
+    # else:
+    #     GRB_population.to_csv(out, mode='a', header=False, index=False)
+    #     GRB_population[GRB_population.detectable & (GRB_population['z'] <= args.zmax if args.zmax is not None else True)].to_csv(out.replace('.csv', '_detectable.csv'), mode='a', header=False, index=False)
 
     if args.radio_lcs:
         print("Generating radio light curves ... this is gonna take a while ...")
