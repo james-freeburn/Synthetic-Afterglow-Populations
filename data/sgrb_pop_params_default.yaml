@@ -14,20 +14,20 @@ Ep:
   Epb: 1600.0     # keV
 
 # Liso-Ep power-law correlation; X0 in keV, Y0 in erg/s (plain numbers)
-Liso-Ep:
+Ep-Liso:
   K: 0.034
   S: 0.84
   Sigma: 0.2
-  X0: 670.0       # keV
-  Y0: 1.0e+52     # erg/s
+  Y0: 670.0       # keV
+  X0: 1.0e+52     # erg/s
 
 # Eiso-Ep power-law correlation; X0 in keV, Y0 in erg (plain numbers)
-Eiso-Ep:
+Ep-Eiso:
   K: 0.042
-  S: 1.1
+  S: 0.91
   Sigma: 0.2
-  X0: 670.0       # keV
-  Y0: 1.0e+51     # erg
+  Y0: 670.0       # keV
+  X0: 1.0e+51     # erg
 
 # Fixed / scalar population parameters
 Gamma_0: 500.0
