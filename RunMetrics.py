@@ -108,7 +108,7 @@ if __name__ == "__main__":
             two_dets = total_detections_per_event >= 2
             two_dets_same_filter = (total_detections_per_event_per_filter >= 2).any(axis=1)
             two_filters = (total_detections_per_event_per_filter >= 1).sum(axis=1) >= 2
-            fade_rate_gt_03 = (fade_rates.groupby('event_id')['fade_rate'].max() > 0.3) & (fade_rates.groupby('event_id')['fade_rate_sigma'].max() > 3.0)
+            fade_rate_gt_03 = ((fade_rates['fade_rate'] > 0.3) & (fade_rates['fade_rate_sigma'] > 3.0)).groupby(level='event_id').any()
 
             masks =  pd.concat({
                 'one_det': one_det,
