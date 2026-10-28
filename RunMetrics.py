@@ -173,13 +173,13 @@ if __name__ == "__main__":
             fraction_err = np.sqrt(fraction * (1 - fraction) / inst_total)
 
             rate = count * rates_scale / ster_to_deg2
-            rate_err = rate * (count_err / count)
+            rate_err = count_err * rates_scale / ster_to_deg2
 
             detection_rate = sky_fraction * count * rates_scale * entry['fov'] * entry['duty_cycle']
-            detection_rate_err = detection_rate * (count_err / count)
+            detection_rate_err = sky_fraction * count_err * rates_scale * entry['fov'] * entry['duty_cycle']
 
-            detection_rate_noGRB = sky_fraction * 4*np.pi*ster_to_deg2 * rate 
-            detection_rate_noGRB_err = detection_rate_noGRB * (rate_err / rate)
+            detection_rate_noGRB = sky_fraction * 4*np.pi*ster_to_deg2 * rate
+            detection_rate_noGRB_err = sky_fraction * 4*np.pi*ster_to_deg2 * rate_err
 
             metrics_df = pd.concat(
                 [metrics_df,
