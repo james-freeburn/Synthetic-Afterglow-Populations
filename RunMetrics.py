@@ -7,7 +7,7 @@ import astropy.units as u
 from scipy.stats import linregress
 
 def compute_fade_rate(group):
-    group = group[~group['magnitude'].isna() & ~group['e_magnitude'].isna()]
+    group = group[~group['magnitude'].isna() & ~group['e_magnitude'].isna()].sort_values('time')
 
     if len(group) < 2:
         return pd.Series({'fade_rate': np.nan, 'fade_rate_err': np.nan, 'fade_rate_sigma': np.nan})
