@@ -489,7 +489,7 @@ if __name__ == "__main__":
             grb_population.grbs[lgrb_mask], _load_params_file(lgrb_path), rng
         )
         for key in kn_params:
-            lgrb_df[f'kn_{key}'] = np.nan
+            lgrb_df[key] = np.nan
         parts.append(lgrb_df)
     if sgrb_mask.any():
         sgrb_path = args.sgrb_params or os.path.join(

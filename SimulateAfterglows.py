@@ -32,11 +32,15 @@ def model_flux(t_d, wavel, model, model_type='afterglow', base_model='vegas_toph
         ag_func = modules_dict['afterglow_models'][base_model]
         flux = ag_func(t, **kwargs)
     elif model_type == 'kilonova':
-        kwargs.update(build_kilonova_kwargs(model))
-        flux = np.concatenate([
-            redback.transient_models.kilonova_models.mosfit_kilonova(t[t < 30.], **kwargs),
-            np.zeros(np.sum(t >= 30.)),
-        ])
+        kn_kwargs = build_kilonova_kwargs(model)
+        if not has_kilonova_parameters(model):
+            flux = np.zeros(len(t))
+        else:
+            kwargs.update(kn_kwargs)
+            flux = np.concatenate([
+                redback.transient_models.kilonova_models.mosfit_kilonova(t[t < 30.], **kwargs),
+                np.zeros(np.sum(t >= 30.)),
+            ])
     # Apply host-galaxy and MW extinction using the extinction package
     wavel_obs_aa = np.array([(nu[0] * u.Hz).to(u.AA, equivalencies=u.spectral()).value])
     ext_mw = extinction.fm07(wavel_obs_aa, av_mw)[0]
@@ -171,6 +175,10 @@ def build_kilonova_kwargs(row, base_model='mosfit_kilonova'):
     kn_dict = {key: val for key, val in row.items()
                if key in KILONOVA_ARGUMENTS and pd.notna(val)}
     return {'base_model': base_model, **kn_dict}
+
+
+def has_kilonova_parameters(row):
+    return any(key in row and pd.notna(row[key]) for key in KILONOVA_ARGUMENTS)
 
 
 def build_parameters(row, av_mw=0.0):
@@ -386,6 +394,8 @@ class Simulation:
             return build_kilonova_kwargs(row)
         if self.model == 'afterglow_models_sed':
             return build_afterglow_kwargs(row, self.jettype, self.cosmo)
+        if not has_kilonova_parameters(row):
+            return build_afterglow_kwargs(row, self.jettype, self.cosmo)
         return {
             'afterglow_kwargs': build_afterglow_kwargs(row, self.jettype, self.cosmo),
             'kilonova_kwargs':  build_kilonova_kwargs(row),
@@ -440,8 +450,12 @@ class Simulation:
         av_mw = 2.742 * float(self.sfd(coords))
         row['av_mw'] = av_mw
 
+        model = self.model
+        if model == 'afterglow_kilonova_sed' and not has_kilonova_parameters(row):
+            model = 'afterglow_models_sed'
+
         sim = SimulateOpticalTransient(
-            model=self.model,
+            model=model,
             parameters=build_parameters(row, av_mw=av_mw),
             pointings_database=self.pointings[survey],
             survey=None,
