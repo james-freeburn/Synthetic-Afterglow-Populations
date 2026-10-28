@@ -62,6 +62,20 @@ def _parse_lgrb_pop_params(raw):
     p['theta_j-Eiso']['Y0'] = p['theta_j-Eiso']['Y0'] * u.rad
     return p
 
+def parse_sgrb_pop_params(raw):
+    """Attach astropy units to correlation parameter dicts loaded from YAML/JSON.
+
+    YAML stores plain numbers; this function re-attaches the units that
+    generate_correlated and synthesize_population_sgrbs expect.
+    """
+    import copy
+    p = copy.deepcopy(raw)
+    p['Ep-Liso']['X0']      = p['Ep-Liso']['X0']      * u.erg / u.s
+    p['Ep-Liso']['Y0']      = p['Ep-Liso']['Y0']      * u.keV
+    p['Ep-Eiso']['X0']      = p['Ep-Eiso']['X0']      * u.erg
+    p['Ep-Eiso']['Y0']      = p['Ep-Eiso']['Y0']      * u.keV
+    return p
+
 
 def _sample_from_spec(spec, n, rng):
     """Draw n samples from a distribution spec dict.
@@ -218,9 +232,24 @@ class GRBPopulation:
         p = self.sgrb_params
         redshifts = sample_redshifts(self.rng, self.n_events, GRBFR=GRBFR_C01, **p['GRBFR'])
         Ep = sample_Ep_sgrbs(self.rng, self.n_events, **p['Ep'])
-
-        Liso = generate_correlated(self.rng, Ep, **p['Liso-Ep'])
-        Eiso = generate_correlated(self.rng, Ep, **p['Eiso-Ep'])
+        Liso = generate_correlated(
+            self.rng,
+            Ep*u.keV, 
+            K=-p['Ep-Liso']['K']/p['Ep-Liso']['S'], 
+            S=(1/p['Ep-Liso']['S']), 
+            Sigma=p['Ep-Liso']['Sigma']/p['Ep-Liso']['S'], 
+            X0=p['Ep-Liso']['Y0'], 
+            Y0=p['Ep-Liso']['X0']
+        )
+        Eiso = generate_correlated(
+            self.rng,
+            Ep*u.keV, 
+            K=-p['Ep-Eiso']['K']/p['Ep-Eiso']['S'], 
+            S=(1/p['Ep-Eiso']['S']), 
+            Sigma=p['Ep-Eiso']['Sigma']/p['Ep-Eiso']['S'], 
+            X0=p['Ep-Eiso']['Y0'], 
+            Y0=p['Ep-Eiso']['X0']
+        )
 
         thv = np.arccos(self.rng.uniform(0.0, 1.0, self.n_events))
         Gamma_0 = p['Gamma_0'] * np.ones(self.n_events)
@@ -260,7 +289,7 @@ def GRBFR_G22(z,p0=79,pz1=3.33,pz2=3.42,pz3=6.21):
     return p0*(1+z)**pz1/(1+((1+z)/pz2)**pz3)
 
 def GRBFR_C01(z,zp=2.3,p1=2.8,p2=3.5):
-    return (1+p1*z)/((1+z/zp)**p2)
+    return (1+p1*z)/(1+(z/zp)**p2)
 
 def sgrb_epdist(Ep, alpha1=0.53, alpha2=4., Epb=1600):
     return np.where(Ep < Epb, (Ep / Epb)**-alpha1, (Ep / Epb)**-alpha2)
@@ -286,7 +315,7 @@ def sample_redshifts(rng,n_samples,GRBFR=GRBFR_G22,**kwargs):
 
     V = cosmo.comoving_volume(z)
     dVdz = np.gradient(V.value, z)
-    dNdz = GRBFR(z,**kwargs) * dVdz / (1 + z)
+    dNdz = GRBFR(z,**kwargs) * dVdz #/ (1 + z)
     pdf_z = dNdz / trapezoid(dNdz, z)
 
     CDF = cumulative_trapezoid(pdf_z, z, initial=0)
@@ -420,8 +449,10 @@ if __name__ == "__main__":
     lgrb_pop = _parse_lgrb_pop_params(
         _load_params_file(args.lgrb_pop_params or os.path.join(_data, 'lgrb_pop_params_default.yaml'))
     )
-    sgrb_pop = _load_params_file(
-        args.sgrb_pop_params or os.path.join(_data, 'sgrb_pop_params_default.yaml')
+    sgrb_pop = parse_sgrb_pop_params(
+        _load_params_file(
+            args.sgrb_pop_params or os.path.join(_data, 'sgrb_pop_params_default.yaml')
+        )
     )
 
     instruments = [
