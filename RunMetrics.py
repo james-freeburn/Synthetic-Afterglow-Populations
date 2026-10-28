@@ -75,20 +75,28 @@ if __name__ == "__main__":
             ('time (days)', '>', 0.)
         ]
     ).reset_index(drop=True)
-    afterglowmodels = pd.read_csv(args.afterglowmodels)
+    if args.afterglowmodels.endswith('.csv'):
+        afterglowmodels = pd.read_csv(args.afterglowmodels)
+    elif args.afterglowmodels.endswith('.parquet'):
+        afterglowmodels = pd.read_parquet(args.afterglowmodels)
     afterglowmodels = afterglowmodels.assign(
                 event_id = 'afterglow_models_sed_' + afterglowmodels['grb_index'].astype(str)
             )
-    grbpopulation = pd.read_csv(args.grbmodels)
-    if 'population' not in grbpopulation.columns:
-        grbpopulation['population'] = 'long'
+    
+    if args.grbmodels.endswith('.csv'):
+        grbpopulation = pd.read_csv(args.grbmodels)
+    elif args.grbmodels.endswith('.parquet'):
+        grbpopulation = pd.read_parquet(args.grbmodels)
+    
+    if 'type' not in grbpopulation.columns:
+        grbpopulation['type'] = 'long'
     afterglow_lcs['grb_index'] = afterglow_lcs['event_id'].apply(lambda x: int(x.split('_')[-1]))
     afterglowmodels['grb_index'] = afterglowmodels['event_id'].apply(lambda x: int(x.split('_')[-1]))
     if args.metrics is None:
-        for population in grbpopulation['population'].unique():
-            print(f"Population {population}: {len(afterglowmodels[afterglowmodels['population'] == population])} afterglows with light curves")
+        for population in grbpopulation['type'].unique():
+            print(f"Population {population}: {len(afterglowmodels[afterglowmodels['type'] == population])} afterglows with light curves")
             
-            grbpopulation_pop = grbpopulation[grbpopulation['population'] == population]
+            grbpopulation_pop = grbpopulation[grbpopulation['type'] == population]
             afterglow_models_pop = afterglowmodels[afterglowmodels['grb_index'].isin(grbpopulation_pop['grb_index'])]
             afterglow_lcs_pop = afterglow_lcs[afterglow_lcs['grb_index'].isin(grbpopulation_pop['grb_index'])]
 
@@ -123,7 +131,7 @@ if __name__ == "__main__":
     ster_to_deg2 = u.sr.to(u.deg**2)
     sky_fraction = (np.sin(np.radians(args.dec_bounds[1])) - np.sin(np.radians(args.dec_bounds[0]))) / 2
     
-    for population in grbpopulation['population'].unique():
+    for population in grbpopulation['type'].unique():
         metrics_df = pd.DataFrame()
         with open(args.instruments[0 if population == 'long' else 1]) as f:
             print(f"Processing metrics for population {population} with instrument file {args.instruments[0 if population == 'long' else 1]}")
@@ -131,12 +139,13 @@ if __name__ == "__main__":
 
         combined_sim = pd.read_csv(f"metrics_{args.output_suffix}_{population}.csv")
         if population == 'long':
-            rates_scale = 15/len(grbpopulation[(grbpopulation['Swift_photon_flux'] > 2.6) & (grbpopulation['population'] == 'long')])
+            rates_scale = 20.238/len(grbpopulation[(grbpopulation['15-150_photon_flux'] > 2.6) & (grbpopulation['type'] == 'long')])
         elif population == 'short':
-            rates_scale = 3.19825/len(grbpopulation[(grbpopulation['Fermi_photon_flux'] > 5.) & (grbpopulation['population'] == 'short')])
+            rates_scale = 3.59104165/len(grbpopulation[(grbpopulation['10-1000_photon_flux'] > 5.) & (grbpopulation['type'] == 'short')])
 
         for entry in inst['instruments']:
-            mask = (combined_sim[f"{entry['instrument_name']}_{entry['sensitivity_type']}"] > entry['sensitivity']) & (combined_sim['population'] == population)
+            mask = (combined_sim[f"{entry['instrument_name']}_{entry['sensitivity_type']}"] > entry['sensitivity']) & (combined_sim['type'] == population)
+            print(f"Instrument {entry['name']} ({entry['sensitivity_type']} > {entry['sensitivity']}): {mask.sum()} detections out of {len(combined_sim)} events for population {population}")
             inst_total = len(combined_sim[mask])
             inst_total_err = np.sqrt(inst_total)
             inst_rate = inst_total * rates_scale/ster_to_deg2
