@@ -148,8 +148,17 @@ def plot_lightcurve(ztf, lsst, ls4, argus, row=None, model=None,
     ax.tick_params(axis='both', which='major', direction='in', length=5, width=1)
     ax.set_xlabel('Time since GRB (days)', fontsize=fontsize)
     ax.set_ylabel('AB Magnitude', fontsize=fontsize)
+    
+    # Add legend for model line styles
+    from matplotlib.lines import Line2D
+    model_legend_elements = [
+        Line2D([0], [0], color='black', lw=2, ls='--', label='Afterglow model'),
+        Line2D([0], [0], color='black', lw=2, ls=':', label='Kilonova model'),
+    ]
+    leg1 = ax.legend(handles=model_legend_elements, fontsize=fontsize, loc='upper right', frameon=False)
+    ax.add_artist(leg1)
     ax.legend(fontsize=fontsize, loc='upper center', bbox_to_anchor=(1.14, 1.02), frameon=False)
-
+    
     ax2 = ax.secondary_xaxis('top', functions=(lambda x: x*24, lambda x: x/24))
     ax2.set_xlabel('Time since GRB (hours)', fontsize=fontsize)
     ax2.tick_params(labelsize=fontsize)
@@ -266,9 +275,10 @@ def _prepare_population(model_df, tbounds, coord_range):
     if 'ra' not in model_df.columns or 'dec' not in model_df.columns:
         model_df['ra'] = np.random.uniform(coord_range[0], coord_range[1], size=len(model_df))
         model_df['dec'] = np.degrees(np.arccos(np.random.uniform(
-            np.cos(np.radians(coord_range[3])), np.cos(np.radians(coord_range[2])),
+            np.cos(np.radians(coord_range[3] + 90.)), 
+            np.cos(np.radians(coord_range[2] + 90.)),
             size=len(model_df),
-        )))
+        ))) - 90.
 
     return model_df
 
@@ -306,7 +316,7 @@ KILONOVA_ARGUMENTS = ['mej_1', 'vej_1', 'kappa_1', 'temperature_floor_1',
 
 SURVEY_FOVS = {'ztf': 47.0, 'ls4': 20., 'lsst': 9.6, 'argus': 50000.}
 LIMMAGS     = {
-    'lsst': 25., 'ztf': 22., 'argus': 21.,
+    'lsst': 25., 'ztf': 22., 'ls4': 22., 'argus': 21.,
     'argus15min': 23.5, 'argus60min': 23.5, 'argus720min': 24.5,
 }
 
@@ -355,7 +365,7 @@ class Simulation:
 
     def load_population(self, parquet_path):
         """Read, prepare, and store the GRB population from a Parquet file."""
-        if not os.path.exists(f"{self.outdir}/{self.model}_parameters.parquet") and not self.clobber:
+        if not os.path.exists(f"{self.outdir}/{self.model}_parameters.parquet") or self.clobber:
             log.info('Loading population from %s', parquet_path)
             model_df = _prepare_population(
                 pd.read_parquet(parquet_path).set_index('grb_index'),
@@ -376,7 +386,6 @@ class Simulation:
             return build_kilonova_kwargs(row)
         if self.model == 'afterglow_models_sed':
             return build_afterglow_kwargs(row, self.jettype, self.cosmo)
-        # afterglow_kilonova_sed
         return {
             'afterglow_kwargs': build_afterglow_kwargs(row, self.jettype, self.cosmo),
             'kilonova_kwargs':  build_kilonova_kwargs(row),
@@ -386,10 +395,6 @@ class Simulation:
 
     def _check_detectability(self, row: dict, survey: str) -> bool:
         """Quick check if the event could be detectable in the survey, to skip expensive sim if not."""
-
-        if ~row['on_axis'] and row['z'] > 0.2:
-            return False  # Off-axis events at high z are undetectable in optical
-
         lim = LIMMAGS.get(survey + self.cadence, LIMMAGS.get(survey))
         if self.pointings[survey] is None:
             return False
@@ -399,9 +404,13 @@ class Simulation:
         t_min = (future['expMJD'] - row['t0']).min()
         if t_min > self.endtransienttime:
             return False
-        t_check = np.linspace(t_min, self.endtransienttime, 30) * u.day
-
-        if self.model == 'mosfit_kilonova' or self.model == 'afterglow_kilonova_sed':
+        # Floor t_min so it stays within the valid interpolation range of the
+        # kilonova model (mosfit_kilonova's photosphere grid starts at
+        # ~1.16e-7 d in the source frame, less after the redshift k-correction).
+        t_min = max(t_min, 1e-3)
+        t_check = np.geomspace(t_min, self.endtransienttime, 100) * u.day
+        
+        if (self.model == 'mosfit_kilonova' or self.model == 'afterglow_kilonova_sed'):
             kn_check = model_flux(t_check, np.array([616.6]*len(t_check)) * u.nm, row, model_type='kilonova', base_model='mosfit_kilonova', cosmo=self.cosmo)
         else:
             kn_check = np.zeros(len(t_check))
@@ -415,12 +424,8 @@ class Simulation:
             ag_check = np.zeros(len(t_check))
 
         mag_check = ((ag_check + kn_check) * u.mJy).to(u.ABmag).value
-
         if np.min(mag_check) > lim:
             return False
-        if lim is not None and t_min > t_check[np.argmin(mag_check)].value:
-            if mag_check[0] > lim:
-                return False
         return True
 
     def _run_survey(self, survey: str, row: dict):
@@ -462,6 +467,10 @@ class Simulation:
         pq_writer, done_ids, n_written = _init_parquet_writer(
             parquet_tmp, parquet_path, self.clobber
         )
+        print(done_ids)
+        if len(done_ids) > 0:
+            log.info('Resuming simulation, skipping already completed events.')
+            self.population = self.population.loc[self.population[self.population['event_id'] == done_ids[-1]].index[0]+1:]
         log.info('Starting simulation for %d events across surveys: %s',
                  len(self.population), ', '.join(self.surveys))
         for row in tqdm.tqdm(self.population):
