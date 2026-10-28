@@ -482,9 +482,8 @@ class Simulation:
             parquet_tmp, parquet_path, self.clobber
         )
         print(done_ids)
-        if len(done_ids) > 0:
+        if done_ids:
             log.info('Resuming simulation, skipping already completed events.')
-            self.population = self.population.loc[self.population[self.population['event_id'] == done_ids[-1]].index[0]+1:]
         log.info('Starting simulation for %d events across surveys: %s',
                  len(self.population), ', '.join(self.surveys))
         for row in tqdm.tqdm(self.population):
