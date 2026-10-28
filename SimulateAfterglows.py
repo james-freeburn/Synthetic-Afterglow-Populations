@@ -297,11 +297,24 @@ def _init_parquet_writer(tmp_path, final_path, clobber):
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
         return None, set(), 0
-    src = tmp_path if os.path.exists(tmp_path) else \
-          (final_path if os.path.exists(final_path) else None)
+    if os.path.exists(final_path):
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        src = final_path
+    else:
+        src = tmp_path if os.path.exists(tmp_path) else None
     if src is None:
         return None, set(), 0
-    existing = pq.read_table(src)
+    try:
+        existing = pq.read_table(src)
+    except (pa.ArrowException, OSError):
+        if src != tmp_path:
+            raise
+        log.warning('Discarding incomplete checkpoint %s.', tmp_path)
+        os.remove(tmp_path)
+        return None, set(), 0
+    if src == tmp_path:
+        os.replace(tmp_path, final_path)
     done_ids = set(existing.column('event_id').to_pylist())
     writer = pq.ParquetWriter(tmp_path, existing.schema)
     writer.write_table(existing)
@@ -504,9 +517,17 @@ class Simulation:
 
             table = pa.Table.from_pandas(sims_df, preserve_index=False)
             if pq_writer is None:
-                pq_writer = pq.ParquetWriter(parquet_tmp, table.schema)
+                pq_writer, done_ids, n_written = _init_parquet_writer(
+                    parquet_tmp, parquet_path, clobber=False
+                )
+                if pq_writer is None:
+                    pq_writer = pq.ParquetWriter(parquet_tmp, table.schema)
             pq_writer.write_table(table)
             n_written += 1
+            pq_writer.close()
+            os.replace(parquet_tmp, parquet_path)
+            pq_writer = None
+            done_ids.add(event_id)
 
             if self.plot:
                 fig, _ = plot_lightcurve(
@@ -521,11 +542,9 @@ class Simulation:
                 plt.close(fig)
 
         log.info('Simulation complete.')
-        if pq_writer is None or n_written == 0:
+        if n_written == 0:
             log.warning('No events were detected in any survey.')
             return
-        pq_writer.close()
-        os.replace(parquet_tmp, parquet_path)
         log.info('Saved %d event(s) to %s', n_written, parquet_path)
 
 
