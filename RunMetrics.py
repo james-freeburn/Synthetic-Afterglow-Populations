@@ -130,9 +130,10 @@ if __name__ == "__main__":
                 on='grb_index', how='left',
             )
             combined_sim = pd.concat([combined_sim, grbpopulation_pop[~grbpopulation_pop.grb_index.isin(combined_sim['grb_index'])]])
-            combined_sim[masks.columns] = combined_sim[masks.columns].apply(
+            metric_columns = masks.columns.drop('event_id')
+            combined_sim[metric_columns] = combined_sim[metric_columns].apply(
                 lambda x: x.convert_dtypes().fillna(False)
-                )
+            )
             combined_sim.to_csv(f"metrics_{args.output_suffix}_{population}.csv", index=False)
             print(len(combined_sim), len(grbpopulation_pop))
     del combined_sim
