@@ -4,10 +4,10 @@ import numpy as np
 import argparse
 import os
 import astropy.units as u
-from scipy.stats import linregress
 
 def compute_fade_rate(group):
-    group = group[~group['magnitude'].isna() & ~group['e_magnitude'].isna()].sort_values('time')
+    valid = np.isfinite(group[['time', 'magnitude', 'e_magnitude']]).all(axis=1)
+    group = group[valid & (group['e_magnitude'] > 0)].sort_values('time')
 
     if len(group) < 2:
         return pd.Series({'fade_rate': np.nan, 'fade_rate_err': np.nan, 'fade_rate_sigma': np.nan})
@@ -19,15 +19,20 @@ def compute_fade_rate(group):
 
     if len(time) < 2:
         return pd.Series({'fade_rate': np.nan, 'fade_rate_err': np.nan, 'fade_rate_sigma': np.nan})
-    elif len(time) == 2:
-        fade_rate = (magnitude[1] - magnitude[0]) / (time[1] - time[0])
-        fade_rate_err = np.sqrt(e_magnitude[0]**2 + e_magnitude[1]**2) / (time[1] - time[0])
-        sigma_fade = fade_rate / fade_rate_err if fade_rate_err > 0 else np.nan
-        return pd.Series({'fade_rate': fade_rate, 'fade_rate_err': fade_rate_err, 'fade_rate_sigma': sigma_fade})
 
-    slope, _, _, _, std_err = linregress(time, magnitude)
-    fade_rate = slope
-    fade_rate_err = std_err
+    sigma_scale = np.min(e_magnitude)
+    weights = (sigma_scale / e_magnitude) ** 2
+    weighted_time = np.average(time, weights=weights)
+    weighted_magnitude = np.average(magnitude, weights=weights)
+    centered_time = time - weighted_time
+    denominator = np.sum(weights * centered_time**2)
+    if not np.isfinite(denominator) or denominator <= 0:
+        return pd.Series({'fade_rate': np.nan, 'fade_rate_err': np.nan, 'fade_rate_sigma': np.nan})
+
+    fade_rate = np.sum(weights * centered_time * (magnitude - weighted_magnitude)) / denominator
+    fade_rate_err = sigma_scale / np.sqrt(denominator)
+    if not np.isfinite(fade_rate) or not np.isfinite(fade_rate_err):
+        return pd.Series({'fade_rate': np.nan, 'fade_rate_err': np.nan, 'fade_rate_sigma': np.nan})
     sigma_fade = fade_rate / fade_rate_err if fade_rate_err > 0 else np.nan
 
     return pd.Series({'fade_rate': fade_rate, 'fade_rate_err': fade_rate_err, 'fade_rate_sigma': sigma_fade})
